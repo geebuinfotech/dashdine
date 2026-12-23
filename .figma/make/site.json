@@ -1,0 +1,11 @@
+{
+  "title": "DashDine OS",
+  "description": "Streamline restaurant operations with DashDine, a SaaS application designed for food and beverage businesses to manage orders, inventory, and customer engagement efficiently.",
+  "robots": {
+    "index": false
+  },
+  "accessibility": {
+    "addBypassLinks": false,
+    "ignoreReducedMotion": false
+  }
+}
