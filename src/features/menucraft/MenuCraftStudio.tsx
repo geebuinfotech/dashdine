@@ -22,7 +22,9 @@ import {
   Coffee,
   Salad
 } from 'lucide-react';
-import { useState } from 'react';
+import { useState, useEffect, useCallback } from 'react';
+import { hasServerLogin } from '../servepos/lib/posApi';
+import { menuApi, type ServerMenuItem, type ServerMenuCategory } from './lib/menuApi';
 import AddMenuModal from './modals/AddMenuModal';
 import EditCategoryModal from './modals/EditCategoryModal';
 import AttachModifierGroupModal from './modals/AttachModifierGroupModal';
@@ -47,6 +49,7 @@ interface MenuItem {
   gp: number;
   channels: string[];
   tags: string[];
+  categoryCode?: string;
 }
 
 const mockMenuItems: MenuItem[] = [
@@ -150,12 +153,89 @@ export default function MenuCraftStudio({ onBack }: MenuCraftStudioProps) {
   const [showItemEditor, setShowItemEditor] = useState(false);
   const [editingItemId, setEditingItemId] = useState<string | undefined>();
 
-  const categories = [
-    { id: 'starters', name: 'Starters', icon: Salad, count: 8, color: 'text-dd-success' },
-    { id: 'mains', name: 'Mains', icon: Utensils, count: 15, color: 'text-dd-warning' },
-    { id: 'beverages', name: 'Beverages', icon: Coffee, count: 12, color: 'text-dd-info' },
-    { id: 'desserts', name: 'Desserts', icon: Package, count: 6, color: 'text-dd-teal' }
-  ];
+  // Real menu for server accounts; demo accounts keep the sample data.
+  const serverMode = hasServerLogin();
+  const [serverItems, setServerItems] = useState<MenuItem[]>([]);
+  const [serverCats, setServerCats] = useState<ServerMenuCategory[]>([]);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const toViewItem = (m: ServerMenuItem): MenuItem => ({
+    id: m.id,
+    name: m.name,
+    price: m.price,
+    category: m.category,
+    categoryCode: m.categoryCode,
+    station: m.station,
+    status: m.status,
+    modifiers: 0,
+    gp: Math.round(m.gp),
+    channels: [
+      m.channelPos && 'POS',
+      m.channelQr && 'QR',
+      m.channelDelivery && 'Delivery',
+      m.channelAggregator && 'Aggregator',
+    ].filter((c): c is string => !!c),
+    tags: [...m.tags, ...m.dietaryTags],
+  });
+
+  const reload = useCallback(async () => {
+    if (!serverMode) return;
+    try {
+      const [items, cats] = await Promise.all([menuApi.items(), menuApi.categories()]);
+      setServerItems(items.map(toViewItem));
+      setServerCats(cats);
+      setLoadError(null);
+    } catch (e) {
+      setLoadError(e instanceof Error ? e.message : 'Could not load the menu.');
+    }
+  }, [serverMode]);
+
+  useEffect(() => { reload(); }, [reload]);
+
+  const allItems = serverMode ? serverItems : mockMenuItems;
+  const draftCount = allItems.filter(i => i.status === 'draft').length;
+
+  const iconFor = (i: number) => [Salad, Utensils, Coffee, Package][i % 4];
+  const colorFor = (i: number) => ['text-dd-success', 'text-dd-warning', 'text-dd-info', 'text-dd-teal'][i % 4];
+  const categories = serverMode
+    ? serverCats.map((c, i) => ({ id: c.id, name: c.name, icon: iconFor(i), count: c.count, color: colorFor(i) }))
+    : [
+        { id: 'starters', name: 'Starters', icon: Salad, count: 8, color: 'text-dd-success' },
+        { id: 'mains', name: 'Mains', icon: Utensils, count: 15, color: 'text-dd-warning' },
+        { id: 'beverages', name: 'Beverages', icon: Coffee, count: 12, color: 'text-dd-info' },
+        { id: 'desserts', name: 'Desserts', icon: Package, count: 6, color: 'text-dd-teal' }
+      ];
+
+  const publishChanges = async () => {
+    if (!serverMode) { setNotice('Demo account: sign in with a real account to publish.'); return; }
+    setBusy(true);
+    try {
+      const r = await menuApi.publishAll();
+      await reload();
+      setNotice(r.published > 0 ? `Published ${r.published} draft item${r.published === 1 ? '' : 's'}. They are now on sale in POS.` : 'No drafts to publish.');
+    } catch (e) {
+      setNotice(e instanceof Error ? e.message : 'Could not publish.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const toggleItemStatus = async (item: MenuItem) => {
+    if (!serverMode) return;
+    setBusy(true);
+    try {
+      const next = item.status === 'active' ? 'hidden' : 'active';
+      const updated = await menuApi.setStatus(item.id, next);
+      setSelectedItem(toViewItem(updated));
+      await reload();
+    } catch (e) {
+      setNotice(e instanceof Error ? e.message : 'Could not change the item.');
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const toggleCategory = (categoryId: string) => {
     setExpandedCategories(prev =>
@@ -197,8 +277,8 @@ export default function MenuCraftStudio({ onBack }: MenuCraftStudioProps) {
     return 'text-dd-danger';
   };
 
-  const filteredItems = mockMenuItems.filter(item => {
-    if (selectedCategory !== 'all' && item.category.toLowerCase() !== selectedCategory) {
+  const filteredItems = allItems.filter(item => {
+    if (selectedCategory !== 'all' && (item.categoryCode ?? item.category.toLowerCase()) !== selectedCategory) {
       return false;
     }
     if (searchQuery && !item.name.toLowerCase().includes(searchQuery.toLowerCase())) {
@@ -218,10 +298,10 @@ export default function MenuCraftStudio({ onBack }: MenuCraftStudioProps) {
         onBack={() => {
           setShowItemEditor(false);
           setEditingItemId(undefined);
+          setSelectedItem(null);
+          reload();
         }}
-        onSaved={(itemId) => {
-          console.log('Item saved:', itemId);
-        }}
+        onSaved={() => { /* list refreshes on return */ }}
       />
     );
   }
@@ -296,7 +376,7 @@ export default function MenuCraftStudio({ onBack }: MenuCraftStudioProps) {
             {/* Status Chips */}
             <div className="flex items-center gap-2">
               <span className="px-3 py-1 bg-dd-warning/10 text-dd-warning rounded-lg text-xs font-medium whitespace-nowrap">
-                Draft: 3
+                Draft: {serverMode ? draftCount : 3}
               </span>
               <span className="px-3 py-1 bg-dd-success/10 text-dd-success rounded-lg text-xs font-medium flex items-center gap-1 whitespace-nowrap">
                 <Check className="w-3 h-3" />
@@ -324,7 +404,7 @@ export default function MenuCraftStudio({ onBack }: MenuCraftStudioProps) {
                 <Plus className="w-4 h-4" />
                 New Item
               </button>
-              <button className="px-4 py-2 bg-dd-saffron text-dd-navy text-sm hover:bg-dd-saffron-hover rounded-lg transition-colors font-medium flex items-center gap-2 whitespace-nowrap">
+              <button onClick={publishChanges} disabled={busy} className="px-4 py-2 bg-dd-saffron text-dd-navy text-sm hover:bg-dd-saffron-hover rounded-lg transition-colors font-medium flex items-center gap-2 whitespace-nowrap disabled:opacity-60">
                 <Check className="w-4 h-4" />
                 Publish Changes
               </button>
@@ -335,6 +415,14 @@ export default function MenuCraftStudio({ onBack }: MenuCraftStudioProps) {
           </div>
         </div>
       </header>
+      {(loadError || notice) && (
+        <div className={`px-6 py-2 text-sm flex items-center justify-between ${loadError ? 'bg-dd-danger/10 text-dd-danger' : 'bg-dd-success/10 text-dd-success'}`}>
+          <span>{loadError ?? notice}</span>
+          {notice && !loadError && (
+            <button onClick={() => setNotice(null)} className="underline">Dismiss</button>
+          )}
+        </div>
+      )}
 
       {/* Body/Content */}
       <div className="flex-1 flex flex-col xl:flex-row gap-4 p-4 overflow-y-auto xl:overflow-hidden">
@@ -448,7 +536,7 @@ export default function MenuCraftStudio({ onBack }: MenuCraftStudioProps) {
                 <Package className="w-4 h-4 flex-shrink-0" />
                 <span className="flex-1 text-left text-sm font-medium">All Items</span>
                 <span className="px-2 py-0.5 bg-gray-100 text-dd-muted rounded text-xs font-medium whitespace-nowrap">
-                  {mockMenuItems.length}
+                  {allItems.length}
                 </span>
               </button>
 
@@ -907,7 +995,7 @@ export default function MenuCraftStudio({ onBack }: MenuCraftStudioProps) {
                   <button className="w-full px-4 py-2 bg-white border border-dd-border text-dd-text rounded-lg hover:bg-gray-50 transition-colors font-medium">
                     Duplicate Item
                   </button>
-                  <button className="w-full px-4 py-2 bg-white border border-dd-border text-dd-text rounded-lg hover:bg-gray-50 transition-colors font-medium flex items-center justify-center gap-2">
+                  <button onClick={() => toggleItemStatus(selectedItem)} disabled={busy} className="w-full px-4 py-2 bg-white border border-dd-border text-dd-text rounded-lg hover:bg-gray-50 transition-colors font-medium flex items-center justify-center gap-2 disabled:opacity-60">
                     {selectedItem.status === 'active' ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                     {selectedItem.status === 'active' ? 'Hide Item' : 'Activate Item'}
                   </button>

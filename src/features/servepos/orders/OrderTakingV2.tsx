@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { ArrowLeft, ChevronLeft, ChevronRight, Clock, Printer, MoreVertical, Plus, Search, Keyboard, Scan, ShoppingCart, CreditCard, Users, ChevronDown, ChevronUp, Lock, X, Check } from 'lucide-react';
 import CustomerModal from '../modals/CustomerModal';
 import DiscountModal from '../modals/DiscountModal';
@@ -8,6 +8,11 @@ import WeighBarcodeSheet from './WeighBarcodeSheet';
 import ModifiersSheet from './ModifiersSheet';
 import SettlementModal from '../modals/SettlementModal';
 import AggregatorSelectionModal, { AggregatorDetails } from '../delivery/AggregatorSelectionModal';
+import { hasServerLogin } from '../lib/posApi';
+import { orderApi, type MenuDto, type OrderDetailDto } from '../lib/orderApi';
+
+const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
+const errText = (e: unknown) => (e instanceof Error ? e.message : 'Something went wrong. Please try again.');
 
 interface OrderTakingV2Props {
   orderId: string;
@@ -42,7 +47,7 @@ export default function OrderTakingV2({ orderId, orderType, tableInfo, onBack, o
   
   // State
   const [selectedItem, setSelectedItem] = useState<any>(null);
-  const [customer, setCustomer] = useState({ name: 'Walk-in', phone: null });
+  const [customer, setCustomer] = useState<{ name: string; phone: string | null }>({ name: 'Walk-in', phone: null });
   const [draftItems, setDraftItems] = useState<any[]>([]);
   const [orderNote, setOrderNote] = useState('');
   const [selectedSeat, setSelectedSeat] = useState('all');
@@ -57,12 +62,38 @@ export default function OrderTakingV2({ orderId, orderType, tableInfo, onBack, o
   } | null>(null);
   const [showVoidPINModal, setShowVoidPINModal] = useState(false);
 
+  // Real accounts: the bill, its KOT rounds and the menu come from the backend. Demo accounts keep the samples.
+  const useServer = hasServerLogin();
+  const [serverMenu, setServerMenu] = useState<MenuDto | null>(null);
+  const [order, setOrder] = useState<OrderDetailDto | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [settled, setSettled] = useState(false);
+
+  useEffect(() => {
+    if (!useServer) return;
+    orderApi.menu().then(setServerMenu).catch((e) => alert(errText(e)));
+  }, [useServer]);
+
+  useEffect(() => {
+    if (!useServer) return;
+    setOrder(null);
+    setDraftItems([]);
+    setSettled(false);
+    orderApi
+      .get(orderId)
+      .then((d) => {
+        setOrder(d);
+        setCustomer({ name: d.order.customer, phone: d.order.customerPhone });
+      })
+      .catch((e) => alert(errText(e)));
+  }, [orderId, useServer]);
+
   // Show aggregator modal for new online orders
   if (isNewOrder && orderType === 'Online' && !aggregatorDetails && !showAggregatorModal) {
     setShowAggregatorModal(true);
   }
 
-  const categories = [
+  const mockCategories = [
     { id: 'all', name: 'All' },
     { id: 'popular', name: 'Popular' },
     { id: 'starters', name: 'Starters' },
@@ -71,7 +102,7 @@ export default function OrderTakingV2({ orderId, orderType, tableInfo, onBack, o
     { id: 'desserts', name: 'Desserts' }
   ];
 
-  const menuItems = [
+  const mockMenuItems = [
     { id: '1', name: 'Margherita Pizza', price: 45, category: 'mains', station: 'Kitchen', image: 'pizza', hasModifiers: true },
     { id: '2', name: 'Caesar Salad', price: 28, category: 'starters', station: 'Kitchen', image: 'salad', hasModifiers: false },
     { id: '3', name: 'Grilled Chicken', price: 65, category: 'mains', station: 'Kitchen', image: 'chicken', hasModifiers: true },
@@ -81,7 +112,12 @@ export default function OrderTakingV2({ orderId, orderType, tableInfo, onBack, o
   ];
 
   // Popular items are items from any category marked as popular
-  const popularItemIds = ['1', '3', '5']; // Pizza, Chicken, Cake
+  const categories = useServer
+    ? [{ id: 'all', name: 'All' }, { id: 'popular', name: 'Popular' }, ...(serverMenu?.categories ?? [])]
+    : mockCategories;
+  const menuItems: { id: string; name: string; price: number; category: string; station: string; hasModifiers: boolean }[] =
+    useServer ? (serverMenu?.items ?? []) : mockMenuItems;
+  const popularItemIds = useServer ? (serverMenu?.items ?? []).filter((i) => i.popular).map((i) => i.id) : ['1', '3', '5']; // Pizza, Chicken, Cake
 
   const filteredItems = selectedCategory === 'all' 
     ? menuItems 
@@ -112,6 +148,28 @@ export default function OrderTakingV2({ orderId, orderType, tableInfo, onBack, o
     }
   ]);
 
+  // The KOTs already sent, newest first, in the shape the rounds list draws.
+  const serverRounds = (order?.rounds ?? [])
+    .map((r) => ({
+      number: r.roundNo,
+      status: r.status === 'served' ? 'completed' : r.status === 'ready' ? 'ready' : 'in-prep',
+      takenAt: new Date(r.sentAt).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' }),
+      waiter: r.sentBy,
+      items: r.items
+        .filter((i) => i.status === 'active')
+        .map((i) => ({
+          id: String(i.id),
+          name: i.modifiers ? `${i.name} (${i.modifiers})` : i.name,
+          qty: i.quantity,
+          status: r.status === 'served' ? 'served' : 'cooking',
+          isLocked: true,
+        })),
+    }))
+    .filter((r) => r.items.length > 0)
+    .reverse();
+  const rounds = useServer ? serverRounds : previousRounds;
+  const nextRound = useServer ? (order?.rounds.length ?? 0) + 1 : 3;
+
   const handleItemClick = (item: any) => {
     if (item.hasModifiers) {
       setSelectedItem(item);
@@ -124,17 +182,19 @@ export default function OrderTakingV2({ orderId, orderType, tableInfo, onBack, o
   const addItemToDraft = (item: any) => {
     // Apply aggregator price multiplier if online order
     const basePrice = item.price;
-    const finalPrice = aggregatorDetails 
-      ? basePrice * aggregatorDetails.priceMultiplier 
-      : basePrice;
+    const multiplier = aggregatorDetails?.priceMultiplier ?? (useServer ? order?.priceMultiplier : undefined) ?? 1;
+    // Add-ons chosen in the modifiers sheet raise the price of that line; they are not multiplied.
+    const extras = Math.max(0, (item.finalPrice ?? basePrice) - basePrice);
+    const finalPrice = basePrice * multiplier + extras;
 
     const newItem = {
       ...item,
+      menuItemId: item.id, // the menu item; `id` below is just a key for this draft line
       id: `draft-${Date.now()}-${Math.random()}`, // Unique ID must come AFTER spread to avoid being overwritten
-      qty: 1,
+      qty: item.qty ?? 1,
       basePrice: basePrice,
       finalPrice: finalPrice,
-      priceMultiplier: aggregatorDetails?.priceMultiplier || 1
+      priceMultiplier: multiplier
     };
     setDraftItems([...draftItems, newItem]);
     
@@ -147,9 +207,35 @@ export default function OrderTakingV2({ orderId, orderType, tableInfo, onBack, o
     setTimeout(() => setToast(null), 5000);
   };
 
-  const handleSendKOT = () => {
+  const handleSendKOT = async () => {
     if (draftItems.length === 0) {
       alert('Add items before sending to kitchen');
+      return;
+    }
+    if (useServer) {
+      setBusy(true);
+      try {
+        const saved = await orderApi.sendRound(
+          orderId,
+          draftItems.map((item) => ({
+            menuItemId: Number(item.menuItemId),
+            quantity: item.qty,
+            modifiers: Array.isArray(item.modifiers) && item.modifiers.length > 0 ? item.modifiers.join(', ') : undefined,
+            // The server prices the dish from the menu; only the add-on extras are sent.
+            extraPrice: Math.max(0, round2(item.finalPrice - item.basePrice * (item.priceMultiplier || 1))),
+            notes: item.note,
+          })),
+        );
+        setOrder(saved);
+        setDraftItems([]);
+        showToast(`KOT ${saved.rounds.length} sent to kitchen successfully!`);
+      } catch (e) {
+        alert(errText(e)); // the draft stays, so nothing is lost
+        return;
+      } finally {
+        setBusy(false);
+      }
+      if (onSendToKitchen) onSendToKitchen();
       return;
     }
     console.log('Sending KOT 3 to kitchen');
@@ -165,8 +251,26 @@ export default function OrderTakingV2({ orderId, orderType, tableInfo, onBack, o
     setShowVoidPINModal(true);
   };
 
-  const handleVoidConfirm = () => {
+  const handleVoidConfirm = async () => {
     if (!voidPending) return;
+    if (useServer && (voidPending.type === 'round-item' || voidPending.type === 'whole-round')) {
+      setBusy(true);
+      try {
+        const saved =
+          voidPending.type === 'round-item'
+            ? await orderApi.voidItem(orderId, voidPending.itemId!, 'Voided at POS')
+            : await orderApi.voidRound(orderId, voidPending.roundNumber!, 'Voided at POS');
+        setOrder(saved);
+        showToast(voidPending.type === 'round-item' ? `Voided: ${voidPending.itemName}` : `KOT ${voidPending.roundNumber} voided`);
+      } catch (e) {
+        alert(errText(e));
+      } finally {
+        setBusy(false);
+        setVoidPending(null);
+        setShowVoidPINModal(false);
+      }
+      return;
+    }
     if (voidPending.type === 'draft-item') {
       setDraftItems(prev => prev.filter(i => i.id !== voidPending.itemId));
       showToast(`Voided: ${voidPending.itemName}`);
@@ -188,10 +292,30 @@ export default function OrderTakingV2({ orderId, orderType, tableInfo, onBack, o
     setShowVoidPINModal(false);
   };
 
-  const subtotal = 120 + draftItems.reduce((sum, item) => sum + (item.finalPrice * item.qty), 0);
-  const tax = subtotal * 0.05;
-  const service = 12;
+  const draftTotal = draftItems.reduce((sum, item) => sum + (item.finalPrice * item.qty), 0);
+  const subtotal = (useServer ? (order?.totals.subtotal ?? 0) : 120) + draftTotal;
+  const taxRate = useServer ? (order?.taxRate ?? 0.05) : 0.05;
+  const tax = useServer ? round2(subtotal * taxRate) : subtotal * 0.05;
+  const service = useServer ? round2(subtotal * (order?.serviceRate ?? 0)) : 12;
   const netTotal = subtotal + tax + service;
+
+  const handleBack = async () => {
+    // An order opened by mistake (nothing on it) is cancelled so its table is free again.
+    if (useServer && order && order.order.itemCount === 0) await orderApi.cancel(orderId).catch(() => {});
+    onBack();
+  };
+
+  const handleSettleClick = () => {
+    if (useServer && draftItems.length > 0) {
+      showToast('Send the draft round to the kitchen before settling.');
+      return;
+    }
+    if (useServer && !(order && order.totals.subtotal > 0)) {
+      showToast('There is nothing on this bill to settle yet.');
+      return;
+    }
+    setShowSettlementModal(true);
+  };
 
   const getStatusColor = (status: string) => {
     switch (status) {
@@ -218,7 +342,7 @@ export default function OrderTakingV2({ orderId, orderType, tableInfo, onBack, o
         <div className="flex items-center justify-between min-h-[36px] max-2xl:flex-wrap gap-y-2">
           {/* Left/Nav */}
           <div className="flex items-center gap-3">
-            <button onClick={onBack} className="p-2 hover:bg-gray-50 rounded-lg transition-colors">
+            <button onClick={handleBack} className="p-2 hover:bg-gray-50 rounded-lg transition-colors">
               <ArrowLeft className="w-5 h-5 text-dd-muted" />
             </button>
 
@@ -281,7 +405,7 @@ export default function OrderTakingV2({ orderId, orderType, tableInfo, onBack, o
             <div className="flex items-center justify-between mb-3">
               <div className="flex items-center gap-2">
                 <span className="px-3 py-1 bg-dd-navy text-white rounded-full text-sm font-semibold">
-                  KOT 3
+                  KOT {nextRound}
                 </span>
                 <span className="px-2 py-0.5 bg-gray-100 text-dd-muted rounded text-xs font-medium whitespace-nowrap">
                   Draft
@@ -348,6 +472,7 @@ export default function OrderTakingV2({ orderId, orderType, tableInfo, onBack, o
             <div className="space-y-2">
               <button
                 onClick={handleSendKOT}
+                disabled={busy}
                 className="w-full px-4 py-3 bg-dd-saffron text-dd-navy rounded-xl font-medium hover:bg-[#e6940a] transition-colors"
                 style={{ minHeight: '52px' }}
               >
@@ -368,7 +493,7 @@ export default function OrderTakingV2({ orderId, orderType, tableInfo, onBack, o
           <div className="bg-white rounded-2xl border border-dd-border p-4">
             <h3 className="text-sm text-dd-text font-medium mb-3">Rounds</h3>
             <div className="space-y-2">
-              {previousRounds.map((round) => (
+              {rounds.map((round) => (
                 <div key={round.number}>
                   <button
                     onClick={() => setExpandedRound(expandedRound === round.number ? null : round.number)}
@@ -554,7 +679,7 @@ export default function OrderTakingV2({ orderId, orderType, tableInfo, onBack, o
           {draftItems.length > 0 && (
             <div className="sticky bottom-4 left-0 right-0 flex justify-center pointer-events-none">
               <div className="px-4 py-2 bg-dd-navy text-white rounded-full shadow-lg flex items-center gap-2 text-sm font-medium pointer-events-auto">
-                <span>KOT 3</span>
+                <span>KOT {nextRound}</span>
                 <span>•</span>
                 <span>{draftItems.length} items</span>
                 <span>•</span>
@@ -680,7 +805,7 @@ export default function OrderTakingV2({ orderId, orderType, tableInfo, onBack, o
                 <span className="text-dd-text">AED {subtotal.toFixed(2)}</span>
               </div>
               <div className="flex items-center justify-between">
-                <span className="text-dd-muted">Tax (5%)</span>
+                <span className="text-dd-muted">Tax ({Math.round(taxRate * 1000) / 10}%)</span>
                 <span className="text-dd-text">AED {tax.toFixed(2)}</span>
               </div>
               <div className="flex items-center justify-between">
@@ -709,7 +834,7 @@ export default function OrderTakingV2({ orderId, orderType, tableInfo, onBack, o
             </button>
 
             <button className="w-full bg-dd-saffron rounded-2xl p-4 hover:bg-[#e6940a] transition-all group"
-              onClick={() => setShowSettlementModal(true)}
+              onClick={handleSettleClick}
             >
               <div className="flex items-center gap-3">
                 <div className="w-12 h-12 bg-white/20 rounded-xl flex items-center justify-center">
@@ -821,6 +946,12 @@ export default function OrderTakingV2({ orderId, orderType, tableInfo, onBack, o
           onSelect={(cust) => {
             setCustomer(cust);
             setShowCustomerModal(false);
+            if (useServer) {
+              orderApi
+                .update(orderId, { customerName: cust.name, customerPhone: cust.phone ?? '' })
+                .then(setOrder)
+                .catch((e) => alert(errText(e)));
+            }
           }}
         />
       )}
@@ -896,21 +1027,34 @@ export default function OrderTakingV2({ orderId, orderType, tableInfo, onBack, o
             setShowModifiersSheet(false);
             setSelectedItem(null);
           }}
-          roundNumber={3}
+          roundNumber={nextRound}
         />
       )}
 
       {showSettlementModal && (
         <SettlementModal
           isOpen={showSettlementModal}
-          onClose={() => setShowSettlementModal(false)}
+          onClose={() => {
+            setShowSettlementModal(false);
+            if (settled) onBack(); // the bill is paid, so go back to the live orders
+          }}
           orderDetails={{
             orderId: orderId,
             customerName: customer.name,
             subtotal: subtotal,
             tax: tax,
-            total: netTotal
+            total: netTotal,
+            ...(useServer ? { taxRate: order?.taxRate ?? 0.05, serviceRate: order?.serviceRate ?? 0 } : {}),
           }}
+          onConfirm={
+            useServer
+              ? async (payload) => {
+                  const saved = await orderApi.settle(orderId, payload);
+                  setOrder(saved);
+                  setSettled(true);
+                }
+              : undefined
+          }
         />
       )}
 
@@ -921,6 +1065,12 @@ export default function OrderTakingV2({ orderId, orderType, tableInfo, onBack, o
           onSelect={(details) => {
             setAggregatorDetails(details);
             setShowAggregatorModal(false);
+            if (useServer) {
+              orderApi
+                .update(orderId, { aggregator: details.name, aggregatorRef: details.orderId, priceMultiplier: details.priceMultiplier })
+                .then(setOrder)
+                .catch((e) => alert(errText(e)));
+            }
           }}
         />
       )}

@@ -1,191 +1,182 @@
 import { DEMO_ADMIN, DEMO_POS } from './demoAccounts';
-import React, { createContext, useContext, useEffect, useState } from 'react';
-import { User, Session } from '@supabase/supabase-js';
-import { supabase } from '@/lib/supabase/client';
+import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import { api, clearToken, getToken, replaceToken, setToken, SESSION_EXPIRED_EVENT } from '@/lib/api/client';
+import { IDLE_TIMEOUT_MS } from './sessionConfig';
+import { useSessionTimeout } from './useSessionTimeout';
+import { SessionTimeoutDialog } from './SessionTimeoutDialog';
+
+type Role = 'admin' | 'staff';
+
+/** The signed-in user. Shape kept close to the old Supabase user so screens keep working. */
+export interface AuthUser {
+  id: string;
+  email: string;
+  user_metadata: { name: string; role: Role; pin?: string };
+}
+
+/** What the backend returns for a user (see dashdine-backend UserResponse). */
+interface BackendUser {
+  id: number;
+  email: string;
+  name: string;
+  role: Role;
+}
+
+interface TokenResponse {
+  token: string;
+  expiresAt: string;
+  user: BackendUser;
+}
 
 interface AuthContextType {
-  user: User | null;
-  session: Session | null;
+  user: AuthUser | null;
+  session: { token: string } | null;
   loading: boolean;
   signIn: (email: string, password: string, mode: 'console' | 'pos', remember: boolean) => Promise<{ error: any }>;
   signOut: () => Promise<void>;
-  userRole: 'admin' | 'staff' | null;
+  userRole: Role | null;
+  /** Why the user was signed out automatically (expired token, inactivity), shown on the login page. */
+  sessionNotice: string | null;
 }
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
+function toAuthUser(u: BackendUser): AuthUser {
+  return { id: String(u.id), email: u.email, user_metadata: { name: u.name, role: u.role } };
+}
+
+function rememberLogin(mode: 'console' | 'pos', remember: boolean) {
+  if (remember) localStorage.setItem('dashdine_remember', 'true');
+  else localStorage.removeItem('dashdine_remember');
+  localStorage.setItem('dashdine_login_mode', mode);
+}
+
+function forgetLogin() {
+  clearToken();
+  localStorage.removeItem('dashdine_login_mode');
+  localStorage.removeItem('dashdine_remember');
+  localStorage.removeItem('dashdine_dev_user');
+}
+
 export function AuthProvider({ children }: { children: React.ReactNode }) {
-  const [user, setUser] = useState<User | null>(null);
-  const [session, setSession] = useState<Session | null>(null);
+  const [user, setUser] = useState<AuthUser | null>(null);
+  const [session, setSession] = useState<{ token: string } | null>(null);
   const [loading, setLoading] = useState(true);
-  const [userRole, setUserRole] = useState<'admin' | 'staff' | null>(null);
+  const [sessionNotice, setSessionNotice] = useState<string | null>(null);
+
+  const userRole = user?.user_metadata.role ?? null;
+
+  /** Sign out because of something other than the user clicking "Sign out". */
+  const endSession = useCallback((notice: string) => {
+    forgetLogin();
+    setSession(null);
+    setUser(null);
+    setSessionNotice(notice);
+  }, []);
+
+  // The server said our token is no longer valid.
+  useEffect(() => {
+    const onExpired = () => endSession('Your session has expired. Please sign in again.');
+    window.addEventListener(SESSION_EXPIRED_EVENT, onExpired);
+    return () => window.removeEventListener(SESSION_EXPIRED_EVENT, onExpired);
+  }, [endSession]);
 
   useEffect(() => {
-    // Check for dev mode user first
+    // Demo accounts (no server) first.
     const devUser = localStorage.getItem('dashdine_dev_user');
     if (devUser) {
       try {
-        const parsedUser = JSON.parse(devUser);
-        setUser(parsedUser);
-        setUserRole(parsedUser.user_metadata?.role || 'admin');
+        setUser(JSON.parse(devUser));
         setLoading(false);
         return;
-      } catch (e) {
-        console.log('Failed to parse dev user, clearing localStorage');
+      } catch {
         localStorage.removeItem('dashdine_dev_user');
       }
     }
-    
-    // Get initial session
-    supabase.auth.getSession().then(({ data: { session } }) => {
-      setSession(session);
-      setUser(session?.user ?? null);
-      
-      // Get user role from metadata
-      if (session?.user) {
-        const role = session.user.user_metadata?.role || 'staff';
-        setUserRole(role);
-      }
-      
-      setLoading(false);
-    });
 
-    // Listen for auth changes
-    const {
-      data: { subscription },
-    } = supabase.auth.onAuthStateChange((_event, session) => {
-      setSession(session);
-      setUser(session?.user ?? null);
-      
-      // Get user role from metadata
-      if (session?.user) {
-        const role = session.user.user_metadata?.role || 'staff';
-        setUserRole(role);
-      } else {
-        setUserRole(null);
-      }
-      
+    // A saved token: renew it, which also tells us who it belongs to.
+    // An expired or invalid token is rejected (401) and handled by the expiry listener above.
+    if (!getToken()) {
       setLoading(false);
-    });
+      return;
+    }
+    api<TokenResponse>('/api/auth/refresh', { method: 'POST' })
+      .then((res) => {
+        replaceToken(res.token);
+        setSession({ token: res.token });
+        setUser(toAuthUser(res.user));
+      })
+      .catch(() => {
+        /* 401 is handled by the expiry listener; a network error keeps the token so a reload can retry */
+      })
+      .finally(() => setLoading(false));
+  }, []);
 
-    return () => subscription.unsubscribe();
+  const renewToken = useCallback(() => {
+    api<TokenResponse>('/api/auth/refresh', { method: 'POST' })
+      .then((res) => {
+        replaceToken(res.token);
+        setSession({ token: res.token });
+      })
+      .catch(() => {
+        /* 401 signs out via the expiry listener; other errors retry at the next interval */
+      });
   }, []);
 
   const signIn = async (email: string, password: string, mode: 'console' | 'pos', remember: boolean) => {
+    setSessionNotice(null);
+
+    // DEV MODE: demo credentials never reach the server.
+    const demo =
+      email === DEMO_ADMIN.email && password === DEMO_ADMIN.password
+        ? { id: 'dev-admin-user', email: DEMO_ADMIN.email, user_metadata: { name: 'Admin User', role: 'admin' as Role } }
+        : email === DEMO_POS.email && password === DEMO_POS.password
+          ? { id: 'dev-pos-user', email: DEMO_POS.email, user_metadata: { name: 'POS Staff', role: 'staff' as Role, pin: '1234' } }
+          : null;
+    if (demo) {
+      clearToken();
+      setUser(demo);
+      rememberLogin(mode, remember);
+      localStorage.setItem('dashdine_dev_user', JSON.stringify(demo));
+      return { error: null };
+    }
+
     try {
-      // DEV MODE: Bypass Supabase auth for demo credentials
-      if (email === DEMO_ADMIN.email && password === DEMO_ADMIN.password) {
-        console.log('✅ Dev mode: Using demo admin credentials');
-        
-        // Create mock session
-        const mockUser = {
-          id: 'dev-admin-user',
-          email: 'admin@dashdine.app',
-          user_metadata: { name: 'Admin User', role: 'admin' },
-          app_metadata: {},
-          aud: 'authenticated',
-          created_at: new Date().toISOString(),
-        } as User;
-        
-        setUser(mockUser);
-        setUserRole('admin');
-        
-        // Store login mode
-        if (remember) {
-          localStorage.setItem('dashdine_remember', 'true');
-        } else {
-          localStorage.removeItem('dashdine_remember');
-        }
-        localStorage.setItem('dashdine_login_mode', mode);
-        localStorage.setItem('dashdine_dev_user', JSON.stringify(mockUser));
-        
-        return { error: null };
-      }
-      
-      // DEV MODE: POS Staff credentials
-      if (email === DEMO_POS.email && password === DEMO_POS.password) {
-        console.log('✅ Dev mode: Using demo POS staff credentials');
-        
-        // Create mock POS user session
-        const mockUser = {
-          id: 'dev-pos-user',
-          email: 'pos@dashdine.app',
-          user_metadata: { name: 'POS Staff', role: 'staff', pin: '1234' },
-          app_metadata: {},
-          aud: 'authenticated',
-          created_at: new Date().toISOString(),
-        } as User;
-        
-        setUser(mockUser);
-        setUserRole('staff');
-        
-        // Store login mode
-        if (remember) {
-          localStorage.setItem('dashdine_remember', 'true');
-        } else {
-          localStorage.removeItem('dashdine_remember');
-        }
-        localStorage.setItem('dashdine_login_mode', mode);
-        localStorage.setItem('dashdine_dev_user', JSON.stringify(mockUser));
-        
-        return { error: null };
-      }
-      
-      // Try actual Supabase authentication
-      const { data, error } = await supabase.auth.signInWithPassword({
-        email,
-        password,
+      const res = await api<TokenResponse>('/api/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({ email: email.trim(), password }),
       });
-
-      if (error) {
-        console.error('❌ Supabase sign in error:', error);
-        return { error };
-      }
-
-      // Store login mode in localStorage
-      if (remember) {
-        localStorage.setItem('dashdine_remember', 'true');
-      } else {
-        localStorage.removeItem('dashdine_remember');
-      }
-      
-      localStorage.setItem('dashdine_login_mode', mode);
-      localStorage.removeItem('dashdine_dev_user'); // Clear dev mode if using real auth
-      
-      // Get user role
-      if (data.user) {
-        const role = data.user.user_metadata?.role || 'staff';
-        setUserRole(role);
-      }
-
+      setToken(res.token, remember);
+      localStorage.removeItem('dashdine_dev_user');
+      rememberLogin(mode, remember);
+      setSession({ token: res.token });
+      setUser(toAuthUser(res.user));
       return { error: null };
     } catch (error) {
-      console.error('❌ Sign in exception:', error);
       return { error };
     }
   };
 
   const signOut = async () => {
-    console.log('🔴 Signing out...');
-    await supabase.auth.signOut();
-    localStorage.removeItem('dashdine_login_mode');
-    localStorage.removeItem('dashdine_remember');
-    localStorage.removeItem('dashdine_dev_user');
-    setUser(null); // Clear user state
-    setUserRole(null);
-    console.log('✅ Sign out complete');
+    forgetLogin();
+    setSession(null);
+    setUser(null);
+    setSessionNotice(null);
   };
 
-  const value = {
-    user,
-    session,
-    loading,
-    signIn,
-    signOut,
-    userRole,
-  };
+  // Sign out after a period of inactivity, and keep the token fresh while the user is active.
+  const { secondsLeft, stay } = useSessionTimeout({
+    enabled: user !== null,
+    onTimeout: () => endSession(`You were signed out after ${IDLE_TIMEOUT_MS / 60000} minutes of inactivity.`),
+    onRenew: session ? renewToken : undefined,
+  });
 
-  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
+  return (
+    <AuthContext.Provider value={{ user, session, loading, signIn, signOut, userRole, sessionNotice }}>
+      {children}
+      <SessionTimeoutDialog secondsLeft={secondsLeft} onStay={stay} onSignOut={signOut} />
+    </AuthContext.Provider>
+  );
 }
 
 export function useAuth() {

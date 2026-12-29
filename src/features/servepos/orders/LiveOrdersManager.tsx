@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import LiveOrdersList from './LiveOrdersList';
 import OpenOrderDetails from './OpenOrderDetails';
 import KOTDraftComposer from './KOTDraftComposer';
@@ -6,6 +6,8 @@ import OrderTakingV2 from './OrderTakingV2';
 import OrderTypeSelectionModal from '../modals/OrderTypeSelectionModal';
 import TableSelectionModal from '../modals/TableSelectionModal';
 import ZoneSelectionModal from '../delivery/ZoneSelectionModal';
+import { hasServerLogin } from '../lib/posApi';
+import { orderApi, toLiveOrder, type OrderTypeCode } from '../lib/orderApi';
 
 interface LiveOrdersManagerProps {
   onBack: () => void;
@@ -26,7 +28,9 @@ export default function LiveOrdersManager({ onBack }: LiveOrdersManagerProps) {
   const [useV2Interface, setUseV2Interface] = useState(true); // Toggle for v2 interface
 
   // State to track all live orders
-  const [liveOrders, setLiveOrders] = useState<any[]>([
+  // Real accounts load the open bills from the backend; demo accounts keep these samples.
+  const useServer = hasServerLogin();
+  const [liveOrders, setLiveOrders] = useState<any[]>(useServer ? [] : [
     {
       id: 'DD-10293',
       type: 'Dine In',
@@ -130,6 +134,20 @@ export default function LiveOrdersManager({ onBack }: LiveOrdersManagerProps) {
     }
   ]);
 
+  const refreshOrders = () => {
+    if (!useServer) return;
+    orderApi.list().then((list) => setLiveOrders(list.map(toLiveOrder))).catch(() => {});
+  };
+
+  // Keep the list fresh while it is on screen (other terminals and the kitchen change bills too).
+  useEffect(() => {
+    if (!useServer || currentView !== 'list') return;
+    refreshOrders();
+    const timer = setInterval(refreshOrders, 15000);
+    return () => clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentView]);
+
   const handleOpenOrder = (orderId: string) => {
     const order = liveOrders.find(o => o.id === orderId);
     if (order) {
@@ -210,7 +228,28 @@ export default function LiveOrdersManager({ onBack }: LiveOrdersManagerProps) {
     createNewOrder('dine-in', table);
   };
 
-  const createNewOrder = (type: string, table: any) => {
+  const createNewOrder = async (type: string, table: any) => {
+    if (useServer) {
+      try {
+        const code = type as OrderTypeCode;
+        let tableId: number | undefined = table?.id;
+        if (code === 'dine-in' && tableId === undefined) {
+          tableId = (await orderApi.tables()).find((t) => t.number === table?.number)?.id;
+        }
+        const created = await orderApi.create({ type: code, tableId });
+        const live = toLiveOrder(created.order);
+        setLiveOrders((list) => [live, ...list.filter((o) => o.id !== live.id)]);
+        setNewOrderType(code);
+        setNewOrderTable(table);
+        setIsCreatingNewOrder(true);
+        setSelectedOrderId(live.id);
+        setCurrentView(useV2Interface ? 'taking-v2' : 'composer');
+      } catch (e) {
+        alert(e instanceof Error ? e.message : 'Could not start the order.');
+      }
+      return;
+    }
+
     // Generate new order ID
     const newOrderId = `DD-${Math.floor(10000 + Math.random() * 90000)}`;
     
@@ -270,6 +309,7 @@ export default function LiveOrdersManager({ onBack }: LiveOrdersManagerProps) {
             createNewOrder('dine-in', tableInfo);
           }}
           liveOrders={liveOrders}
+          onChanged={refreshOrders}
         />
       )}
 

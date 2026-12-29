@@ -10,7 +10,7 @@ function cn(...c: (string | false | null | undefined)[]) {
 }
 
 export default function DashDineLogin() {
-  const { signIn } = useAuth();
+  const { signIn, sessionNotice } = useAuth();
   const navigate = useNavigate();
   
   const [email, setEmail] = useState(DEMO_ADMIN.email);
@@ -298,6 +298,13 @@ export default function DashDineLogin() {
                 Sign in to access your dashboard
               </p>
             </div>
+
+            {/* Signed out automatically (expired or idle) */}
+            {sessionNotice && !error && (
+              <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-sm text-amber-700 mb-4">
+                {sessionNotice}
+              </div>
+            )}
 
             {/* Error Message */}
             {error && (
