@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { X, CreditCard, Banknote, LayoutGrid, UserCheck, Tag, Percent, Phone, Mail, Printer, CheckCircle, Gift, Utensils, Lock } from 'lucide-react';
 import ManagerPINModal from './ManagerPINModal';
+import type { SettleBody, SettlePayment } from '../lib/orderApi';
 
 interface SettlementModalProps {
   isOpen: boolean;
@@ -11,14 +12,22 @@ interface SettlementModalProps {
     subtotal: number;
     tax: number;
     total: number;
+    /** Given for real (saved) bills: the discount then comes off the subtotal, before tax, as the server does it. */
+    taxRate?: number;
+    serviceRate?: number;
   };
+  /** For real bills: saves the settlement. If it throws, the bill is not marked paid and the cashier sees why. */
+  onConfirm?: (payload: SettleBody) => Promise<void>;
 }
+
+const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
 
 type PaymentMode = 'cash' | 'card' | 'multi-pay' | 'credit' | 'complimentary' | 'staff-food';
 type DiscountType = 'amount' | 'percentage';
 type CardType = 'visa' | 'mastercard' | 'amex' | 'discover' | 'other';
 
-export default function SettlementModal({ isOpen, onClose, orderDetails }: SettlementModalProps) {
+export default function SettlementModal({ isOpen, onClose, orderDetails, onConfirm }: SettlementModalProps) {
+  const [settling, setSettling] = useState(false);
   const [selectedPayMode, setSelectedPayMode] = useState<PaymentMode>('cash');
   const [selectedCardType, setSelectedCardType] = useState<CardType>('visa');
   const [discountType, setDiscountType] = useState<DiscountType>('amount');
@@ -44,16 +53,22 @@ export default function SettlementModal({ isOpen, onClose, orderDetails }: Settl
   if (!isOpen) return null;
 
   // Calculate discount amount
+  const serverRates = orderDetails.taxRate !== undefined;
+  const discountBase = serverRates ? orderDetails.subtotal : orderDetails.total;
   const calculateDiscount = () => {
     if (discountType === 'amount') {
-      return Math.min(discountValue, orderDetails.total);
+      return Math.min(discountValue, discountBase);
     } else {
-      return (orderDetails.total * discountValue) / 100;
+      return round2((discountBase * Math.min(discountValue, 100)) / 100);
     }
   };
 
   const discountAmount = calculateDiscount();
-  const finalTotal = orderDetails.total - discountAmount;
+  // Real bills: tax and service charge are worked out on what is left after the discount.
+  const taxableBase = orderDetails.subtotal - discountAmount;
+  const taxAmount = serverRates ? round2(taxableBase * (orderDetails.taxRate ?? 0)) : orderDetails.tax;
+  const serviceAmount = serverRates ? round2(taxableBase * (orderDetails.serviceRate ?? 0)) : 0;
+  const finalTotal = serverRates ? round2(taxableBase + taxAmount + serviceAmount) : orderDetails.total - discountAmount;
 
   // Calculate change for cash payment
   const tenderedNum = parseFloat(tenderedAmount) || 0;
@@ -72,7 +87,7 @@ export default function SettlementModal({ isOpen, onClose, orderDetails }: Settl
     { id: 'staff-food', label: 'Staff Food', icon: Utensils, color: 'bg-gray-500' }
   ];
 
-  const handleSettlePayment = () => {
+  const handleSettlePayment = async () => {
     // Validation
     if (selectedPayMode === 'credit' && (!customerDetails.name || !customerDetails.mobile)) {
       alert('Customer details are mandatory for Credit payment');
@@ -99,6 +114,39 @@ export default function SettlementModal({ isOpen, onClose, orderDetails }: Settl
       return;
     }
 
+    if (onConfirm) {
+      const payments: SettlePayment[] =
+        selectedPayMode === 'cash'
+          ? [{ method: 'cash', amount: finalTotal, tendered: tenderedNum }]
+          : selectedPayMode === 'card'
+            ? [{ method: 'card', amount: finalTotal, reference: selectedCardType }]
+            : selectedPayMode === 'multi-pay'
+              ? ([
+                  { method: 'cash', amount: multiPayAmounts.cash },
+                  { method: 'card', amount: multiPayAmounts.card, reference: selectedCardType },
+                ] as SettlePayment[]).filter((p) => p.amount > 0)
+              : selectedPayMode === 'credit'
+                ? [{ method: 'credit', amount: finalTotal, customerPhone: customerDetails.mobile }]
+                : selectedPayMode === 'complimentary'
+                  ? [{ method: 'complimentary', amount: finalTotal, reference: complimentaryReason || undefined }]
+                  : [{ method: 'staff-food', amount: finalTotal, reference: staffFoodReason || undefined }];
+      setSettling(true);
+      try {
+        await onConfirm({
+          discountType: discountValue > 0 ? discountType : undefined,
+          discountValue: discountValue > 0 ? discountValue : undefined,
+          payments,
+        });
+      } catch (e) {
+        alert(e instanceof Error ? e.message : 'The payment could not be saved.');
+        return; // the bill stays open
+      } finally {
+        setSettling(false);
+      }
+      setShowSuccessScreen(true);
+      return;
+    }
+
     console.log('Settlement:', {
       orderId: orderDetails.orderId,
       paymentMode: selectedPayMode,
@@ -121,7 +169,7 @@ export default function SettlementModal({ isOpen, onClose, orderDetails }: Settl
 Order: ${orderDetails.orderId}
 Customer: ${customerDetails.name || orderDetails.customerName || 'Walk-in'}
 Subtotal: AED ${orderDetails.subtotal.toFixed(2)}
-Tax: AED ${orderDetails.tax.toFixed(2)}
+Tax: AED ${taxAmount.toFixed(2)}
 Discount: -AED ${discountAmount.toFixed(2)}
 Total: AED ${finalTotal.toFixed(2)}
 Payment: ${selectedPayMode.toUpperCase()}
@@ -255,9 +303,15 @@ Thank you for dining with us!
                     <span className="text-dd-text">AED {orderDetails.subtotal.toFixed(2)}</span>
                   </div>
                   <div className="flex justify-between text-sm">
-                    <span className="text-dd-muted">Tax (5%)</span>
-                    <span className="text-dd-text">AED {orderDetails.tax.toFixed(2)}</span>
+                    <span className="text-dd-muted">Tax{serverRates ? ` (${Math.round((orderDetails.taxRate ?? 0) * 1000) / 10}%)` : ' (5%)'}</span>
+                    <span className="text-dd-text">AED {taxAmount.toFixed(2)}</span>
                   </div>
+                  {serviceAmount > 0 && (
+                    <div className="flex justify-between text-sm">
+                      <span className="text-dd-muted">Service charge</span>
+                      <span className="text-dd-text">AED {serviceAmount.toFixed(2)}</span>
+                    </div>
+                  )}
                   {discountAmount > 0 && (
                     <div className="flex justify-between text-sm text-dd-success">
                       <span>Discount</span>
@@ -638,7 +692,8 @@ Thank you for dining with us!
             </button>
             <button
               onClick={handleSettlePayment}
-              className="px-8 py-3 bg-dd-saffron text-dd-navy rounded-xl hover:bg-[#e6940a] transition-colors font-semibold shadow-lg whitespace-nowrap"
+              disabled={settling}
+              className="px-8 py-3 bg-dd-saffron text-dd-navy rounded-xl hover:bg-[#e6940a] transition-colors font-semibold shadow-lg whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed"
               style={{ minHeight: '52px' }}
             >
               Settle Payment

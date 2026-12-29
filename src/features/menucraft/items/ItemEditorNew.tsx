@@ -14,6 +14,8 @@ import {
   Boxes
 } from 'lucide-react';
 import { useState, useEffect } from 'react';
+import { hasServerLogin } from '../../servepos/lib/posApi';
+import { menuApi, type ServerMenuItem, type MenuItemInput } from '../lib/menuApi';
 import ItemCustomization from './ItemCustomization';
 import AttributesVariants from './AttributesVariants';
 
@@ -102,9 +104,90 @@ export default function ItemEditor({ itemId, menuId, categoryId, outletScope, on
     dietaryTags: []
   });
 
+  const serverMode = hasServerLogin();
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const fromServer = (m: ServerMenuItem): ItemData => ({
+    id: m.id,
+    serialNumber: m.serialNumber,
+    itemCode: m.itemCode ?? '',
+    barcode: m.barcode ?? '',
+    name: m.name,
+    localName: m.localName ?? '',
+    unit: m.unit,
+    menuCategory: m.menuCategory ?? 'Food',
+    menuType: m.menuType ?? 'All Day',
+    station: m.station,
+    basePrice: m.price,
+    cost: m.cost,
+    status: m.status,
+    channels: { pos: m.channelPos, qr: m.channelQr, delivery: m.channelDelivery, aggregator: m.channelAggregator },
+    description: m.description ?? '',
+    category: m.category,
+    subCategory: m.subCategory ?? '',
+    tags: m.tags,
+    dietaryTags: m.dietaryTags,
+  });
+
+  const toInput = (status: ItemData['status']): MenuItemInput => ({
+    name: itemData.name.trim(),
+    itemCode: itemData.itemCode.trim() || undefined,
+    barcode: itemData.barcode,
+    localName: itemData.localName,
+    description: itemData.description,
+    unit: itemData.unit,
+    menuType: itemData.menuType,
+    menuCategory: itemData.menuCategory,
+    category: itemData.category.trim(),
+    subCategory: itemData.subCategory,
+    station: itemData.station,
+    price: itemData.basePrice ?? 0,
+    cost: itemData.cost ?? 0,
+    status,
+    channelPos: itemData.channels.pos,
+    channelQr: itemData.channels.qr,
+    channelDelivery: itemData.channels.delivery,
+    channelAggregator: itemData.channels.aggregator,
+    tags: itemData.tags,
+    dietaryTags: itemData.dietaryTags,
+  });
+
+  // Server accounts: load the real item (edit) or the next serial number and categories (new)
+  useEffect(() => {
+    if (!serverMode) return;
+    let alive = true;
+    (async () => {
+      try {
+        const [cats, all] = await Promise.all([menuApi.categories(), menuApi.items()]);
+        if (!alive) return;
+        setCategories(cats.map(c => c.name));
+        const subs = Array.from(new Set(all.map(i => i.subCategory).filter((x): x is string => !!x)));
+        if (subs.length) setSubCategories(prev => Array.from(new Set([...prev, ...subs])));
+        if (itemId) {
+          const found = all.find(i => i.id === itemId);
+          if (found) setItemData(fromServer(found));
+        } else {
+          const next = all.reduce((mx, i) => Math.max(mx, i.serialNumber), 0) + 1;
+          setItemData(prev => ({
+            ...prev,
+            serialNumber: next,
+            category: prev.category
+              ? (cats.find(c => c.id === prev.category || c.name === prev.category)?.name ?? '')
+              : '',
+          }));
+        }
+      } catch (e) {
+        if (alive) setSaveError(e instanceof Error ? e.message : 'Could not load the menu.');
+      }
+    })();
+    return () => { alive = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [itemId, serverMode]);
+
   // Get next serial number on mount (for new items)
   useEffect(() => {
-    if (!itemId) {
+    if (!serverMode && !itemId) {
       // In production, this would fetch the count of existing items from the database
       // For now, simulate getting the next serial number from localStorage
       const savedItems = localStorage.getItem('menucraft_items_count');
@@ -115,7 +198,7 @@ export default function ItemEditor({ itemId, menuId, categoryId, outletScope, on
 
   // Auto-save timer
   useEffect(() => {
-    if (hasUnsavedChanges && itemData.name.trim() !== '') {
+    if (!serverMode && hasUnsavedChanges && itemData.name.trim() !== '') {
       const timer = setTimeout(() => {
         handleAutoSave();
       }, 1500);
@@ -137,23 +220,45 @@ export default function ItemEditor({ itemId, menuId, categoryId, outletScope, on
     setSaveState('unsaved');
   };
 
-  const handleSaveDraft = async () => {
+  const persist = async (status: ItemData['status']) => {
+    if (serverMode) {
+      if (!isValid || itemData.category.trim() === '') {
+        setSaveError('Enter a name, category, station and a price above 0 first.');
+        return;
+      }
+      setSaveError(null);
+      setBusy(true);
+      setSaveState('saving');
+      try {
+        const saved = itemId
+          ? await menuApi.update(itemId, toInput(status))
+          : await menuApi.create(toInput(status));
+        setHasUnsavedChanges(false);
+        setSaveState('saved');
+        onSaved?.(saved.id);
+        onBack();
+      } catch (e) {
+        setSaveState('unsaved');
+        setSaveError(e instanceof Error ? e.message : 'Could not save the item.');
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
     setSaveState('saving');
     await new Promise(resolve => setTimeout(resolve, 500));
-    console.log('Saving draft:', itemData);
-    
-    // Save the new count to localStorage for serial number tracking
     if (!itemId) {
       localStorage.setItem('menucraft_items_count', itemData.serialNumber.toString());
     }
-    
     setSaveState('saved');
     setHasUnsavedChanges(false);
-    if (onSaved) {
-      onSaved(itemData.id);
-    }
+    onSaved?.(itemData.id);
     onBack();
   };
+
+  // Save Draft keeps an active item active (it only saves the edits); a new item stays a draft.
+  const handleSaveDraft = () => persist(itemData.status === 'active' ? 'active' : itemData.status);
+  const handlePublish = () => persist('active');
 
   const handleBackClick = () => {
     if (hasUnsavedChanges && saveState === 'unsaved') {
@@ -215,17 +320,20 @@ export default function ItemEditor({ itemId, menuId, categoryId, outletScope, on
             <button onClick={handleBackClick} className="px-4 py-2 text-sm text-dd-text hover:bg-gray-50 rounded-lg transition-colors font-medium whitespace-nowrap">
               Cancel
             </button>
-            <button onClick={handleSaveDraft} className="px-4 py-2 bg-white border border-dd-border text-sm text-dd-text hover:bg-gray-50 rounded-lg transition-colors font-medium flex items-center gap-2 whitespace-nowrap">
+            <button onClick={handleSaveDraft} disabled={busy} className="px-4 py-2 bg-white border border-dd-border text-sm text-dd-text hover:bg-gray-50 rounded-lg transition-colors font-medium flex items-center gap-2 whitespace-nowrap">
               <Save className="w-4 h-4" />
               Save Draft
             </button>
-            <button disabled={!isValid} className={`whitespace-nowrap px-4 py-2 text-sm rounded-lg transition-colors font-medium flex items-center gap-2 ${isValid ? 'bg-dd-saffron text-dd-navy hover:bg-dd-saffron-hover' : 'bg-gray-200 text-dd-muted cursor-not-allowed'}`}>
+            <button onClick={handlePublish} disabled={!isValid || busy} className={`whitespace-nowrap px-4 py-2 text-sm rounded-lg transition-colors font-medium flex items-center gap-2 ${isValid ? 'bg-dd-saffron text-dd-navy hover:bg-dd-saffron-hover' : 'bg-gray-200 text-dd-muted cursor-not-allowed'}`}>
               <Check className="w-4 h-4" />
               Publish
             </button>
           </div>
         </div>
       </header>
+      {saveError && (
+        <div className="bg-dd-danger/10 text-dd-danger text-sm px-6 py-2">{saveError}</div>
+      )}
 
       {/* Body */}
       <div className="flex-1 p-4 sm:p-6 overflow-y-auto">
@@ -745,7 +853,9 @@ export default function ItemEditor({ itemId, menuId, categoryId, outletScope, on
               />
               <button onClick={() => {
                 if (newCategoryName.trim()) {
-                  setCategories([...categories, newCategoryName.trim()]);
+                  if (!categories.some(c => c.toLowerCase() === newCategoryName.trim().toLowerCase())) {
+                    setCategories([...categories, newCategoryName.trim()]);
+                  }
                   updateField('category', newCategoryName.trim());
                   setNewCategoryName('');
                   setShowNewCategoryModal(false);

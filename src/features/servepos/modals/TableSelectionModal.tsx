@@ -1,5 +1,7 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { X, Search, Users, Clock, DollarSign, CheckCircle } from 'lucide-react';
+import { hasServerLogin } from '../lib/posApi';
+import { minutesLabel, orderApi } from '../lib/orderApi';
 
 interface TableSelectionModalProps {
   isOpen: boolean;
@@ -10,6 +12,7 @@ interface TableSelectionModalProps {
 }
 
 interface TableInfo {
+  id?: number; // set for saved tables
   number: string;
   floor: string;
   capacity: number;
@@ -25,11 +28,37 @@ interface TableInfo {
 export default function TableSelectionModal({ isOpen, onClose, onSelectTable, onOpenExistingOrder, selectedZone }: TableSelectionModalProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedFloor, setSelectedFloor] = useState('all');
+  const [serverTables, setServerTables] = useState<TableInfo[] | null>(null);
+
+  // Real accounts see the real tables and which of them have an open bill.
+  useEffect(() => {
+    if (!isOpen || !hasServerLogin()) return;
+    orderApi
+      .tables()
+      .then((list) =>
+        setServerTables(
+          list.map((t) => ({
+            id: t.id,
+            number: t.number,
+            floor: t.floor,
+            zone: t.zone,
+            capacity: t.capacity,
+            status: t.status,
+            orderId: t.orderId ?? undefined,
+            customerName: t.customerName ?? undefined,
+            orderTime: minutesLabel(t.orderTime),
+            amount: t.amount ?? undefined,
+            pax: t.pax ?? undefined,
+          })),
+        ),
+      )
+      .catch((e) => alert(e instanceof Error ? e.message : 'Could not load the tables.'));
+  }, [isOpen]);
 
   if (!isOpen) return null;
 
   // Mock table data
-  const allTables: TableInfo[] = [
+  const mockTables: TableInfo[] = [
     // Occupied tables - Family Area
     { number: 'T5', floor: 'Ground Floor', zone: 'family-area', capacity: 4, status: 'occupied', orderId: 'DD-10293', customerName: 'Ahmed Ali', orderTime: '35 min', amount: 245.50, pax: 3 },
     { number: 'T12', floor: 'Ground Floor', zone: 'family-area', capacity: 6, status: 'occupied', orderId: 'DD-10298', customerName: 'Sarah Khan', orderTime: '12 min', amount: 132.00, pax: 4 },
@@ -75,6 +104,7 @@ export default function TableSelectionModal({ isOpen, onClose, onSelectTable, on
     { number: 'T35', floor: 'Terrace', zone: 'outdoor', capacity: 2, status: 'empty' },
   ];
 
+  const allTables: TableInfo[] = hasServerLogin() ? (serverTables ?? []) : mockTables;
   const floors = ['all', 'Ground Floor', 'First Floor', 'Terrace'];
 
   // Zone name mapping

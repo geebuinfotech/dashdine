@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   ArrowLeft,
   Store,
@@ -55,6 +55,19 @@ import LiveOrdersManager from './orders/LiveOrdersManager';
 import ConsoleDashboard from '@/features/console/ConsoleDashboard';
 import ZReportMain from './reports/ZReportMain';
 import { useAuth } from '@/features/auth/AuthContext';
+import { ApiError } from '@/lib/api/client';
+import {
+  customerApi,
+  hasServerLogin,
+  posApi,
+  type CashMovement,
+  type CashMovementType,
+  type CustomerForm,
+  type LedgerRow,
+  type PosCustomer,
+  type PosSession,
+  type ReceiptMethod,
+} from './lib/posApi';
 
 interface ServePosProps {
   onBack: () => void;
@@ -79,11 +92,77 @@ const initialDenominations: Denomination[] = [
   { value: 0.25, label: 'AED 0.25', qty: 0 }
 ];
 
+// A fresh copy each time, so counts typed for one session never leak into the next.
+const freshDenominations = (): Denomination[] => initialDenominations.map((d) => ({ ...d }));
+
+const errorText = (e: unknown) => (e instanceof Error ? e.message : 'Something went wrong. Please try again.');
+
+// Sample customers for the demo accounts, which do not use the backend.
+const demoCustomers: PosCustomer[] = [
+  { id: 1, name: 'Ahmed Al Maktoum', phone: '+971 50 123 4567', balance: 450.0, status: 'Active' },
+  { id: 2, name: 'Sara Mohammed', phone: '+971 55 987 6543', balance: -120.5, status: 'Credit Hold' },
+  { id: 3, name: 'Omar Hassan', phone: '+971 56 456 7890', balance: 0, status: 'Active' },
+  { id: 4, name: 'Fatima Ali', phone: '+971 52 321 9876', balance: 280.0, status: 'VIP' },
+].map((c) => ({
+  customerCode: `CUST${String(c.id).padStart(4, '0')}`,
+  phone2: '',
+  phone3: '',
+  address: '',
+  addressLabel: 'Home',
+  creditLimitType: 'amount',
+  creditLimitAmount: '',
+  creditLimitBills: '',
+  discountPercentage: '',
+  deliveryAddresses: [],
+  ...c,
+}));
+
+const emptyCustomerForm = (): CustomerForm => ({
+  customerCode: '',
+  name: '',
+  phone: '',
+  phone2: '',
+  phone3: '',
+  status: 'Active',
+  address: '',
+  addressLabel: 'Home',
+  creditLimitType: 'amount',
+  creditLimitAmount: '',
+  creditLimitBills: '',
+  discountPercentage: '',
+  openingBalance: '',
+  deliveryAddresses: [],
+});
+
+/** Shape the cash drop list expects, built from a saved movement. */
+const toCashDropRecord = (m: CashMovement) => {
+  const when = new Date(m.createdAt);
+  return {
+    id: m.movementNo,
+    date: when.toLocaleDateString('en-CA'), // yyyy-mm-dd in local time
+    time: when.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }),
+    type: m.type,
+    amount: m.amount,
+    reason: m.reason,
+    reference: m.reference ?? 'N/A',
+    receivedBy: m.receivedBy,
+    notes: m.notes ?? '',
+    performedBy: m.performedBy,
+  };
+};
+
 export default function ServePos({ onBack }: ServePosProps) {
   const [currentView, setCurrentView] = useState<View>('cards');
   const [sessionActive, setSessionActive] = useState(false);
-  const [startDenominations, setStartDenominations] = useState<Denomination[]>(initialDenominations);
-  const [closeDenominations, setCloseDenominations] = useState<Denomination[]>(initialDenominations);
+  const [startDenominations, setStartDenominations] = useState<Denomination[]>(freshDenominations);
+  const [closeDenominations, setCloseDenominations] = useState<Denomination[]>(freshDenominations);
+
+  // Saved on the backend when signed in with a real account; demo accounts stay on sample data.
+  const useServer = hasServerLogin();
+  const [session, setSession] = useState<PosSession | null>(null);
+  const [startNotes, setStartNotes] = useState('');
+  const [posBusy, setPosBusy] = useState(false);
+  const [posError, setPosError] = useState<string | null>(null);
   const [searchCustomer, setSearchCustomer] = useState('');
   const [selectedCustomer, setSelectedCustomer] = useState<number | null>(null);
   const [showXReport, setShowXReport] = useState(false);
@@ -142,7 +221,7 @@ export default function ServePos({ onBack }: ServePosProps) {
     receivedBy: string;
     notes: string;
     performedBy: string;
-  }>>([
+  }>>(useServer ? [] : [
     {
       id: 'CD001',
       date: '2025-12-27',
@@ -171,7 +250,7 @@ export default function ServePos({ onBack }: ServePosProps) {
 
   // Auto-generate customer code
   const generateCustomerCode = () => {
-    const nextId = Math.max(...mockCustomers.map(c => c.id), 0) + 1;
+    const nextId = Math.max(...customers.map(c => c.id), 0) + 1;
     const paddedId = nextId.toString().padStart(4, '0');
     return `CUST${paddedId}`;
   };
@@ -181,34 +260,258 @@ export default function ServePos({ onBack }: ServePosProps) {
   };
 
   const updateDenomination = (index: number, qty: number, isClose = false) => {
-    if (isClose) {
-      const updated = [...closeDenominations];
-      updated[index].qty = Math.max(0, qty);
-      setCloseDenominations(updated);
-    } else {
-      const updated = [...startDenominations];
-      updated[index].qty = Math.max(0, qty);
-      setStartDenominations(updated);
+    const setList = isClose ? setCloseDenominations : setStartDenominations;
+    setList((list) => list.map((d, i) => (i === index ? { ...d, qty: Math.max(0, qty) } : d)));
+  };
+
+  /** Pull the open session from the server, so the screen matches what is saved. */
+  const syncSession = async () => {
+    const current = await posApi.currentSession();
+    setSession(current);
+    setSessionActive(current !== null);
+    return current;
+  };
+
+  const startSession = async () => {
+    if (!useServer) {
+      setSessionActive(true);
+      setCurrentView('live-orders');
+      return;
+    }
+    setPosBusy(true);
+    setPosError(null);
+    try {
+      setSession(await posApi.openSession(startDenominations, startNotes));
+      setSessionActive(true);
+      setStartDenominations(freshDenominations());
+      setStartNotes('');
+      setCurrentView('live-orders');
+    } catch (e) {
+      setPosError(errorText(e));
+      // Someone else already opened it: show the real state instead of a stale screen.
+      if (e instanceof ApiError && e.status === 409) await syncSession().catch(() => {});
+    } finally {
+      setPosBusy(false);
     }
   };
 
-  const startSession = () => {
-    setSessionActive(true);
-    setCurrentView('live-orders');
-  };
-
-  const closeSession = () => {
+  const closeSession = async () => {
+    if (useServer) {
+      if (!session) return;
+      setPosBusy(true);
+      setPosError(null);
+      try {
+        await posApi.closeSession(session.id, closeDenominations, '');
+      } catch (e) {
+        setPosError(errorText(e));
+        if (e instanceof ApiError && e.status === 409) await syncSession().catch(() => {});
+        setPosBusy(false);
+        return;
+      }
+      setSession(null);
+      setPosBusy(false);
+    }
     setSessionActive(false);
     setCurrentView('cards');
-    setCloseDenominations(initialDenominations);
+    setCloseDenominations(freshDenominations());
   };
 
-  const [mockCustomers, setMockCustomers] = useState([
-    { id: 1, name: 'Ahmed Al Maktoum', phone: '+971 50 123 4567', balance: 450.00, status: 'Active' },
-    { id: 2, name: 'Sara Mohammed', phone: '+971 55 987 6543', balance: -120.50, status: 'Credit Hold' },
-    { id: 3, name: 'Omar Hassan', phone: '+971 56 456 7890', balance: 0, status: 'Active' },
-    { id: 4, name: 'Fatima Ali', phone: '+971 52 321 9876', balance: 280.00, status: 'VIP' }
-  ]);
+  const closeCustomerForm = () => {
+    setShowAddCustomerModal(false);
+    setIsEditMode(false);
+    setEditingCustomerId(null);
+    setNewCustomerForm(emptyCustomerForm());
+    setNewDeliveryAddress({ label: '', address: '' });
+  };
+
+  const saveCustomer = async () => {
+    const form = newCustomerForm;
+    if (!(form.name && form.phone)) {
+      alert('Please fill all required fields (Name and Phone)');
+      return;
+    }
+    const discount = parseFloat(form.discountPercentage);
+    if (form.discountPercentage !== '' && !(discount >= 0 && discount <= 100)) {
+      alert('Discount must be between 0 and 100.');
+      return;
+    }
+    const limit = parseFloat(form.creditLimitType === 'amount' ? form.creditLimitAmount : form.creditLimitBills);
+    if (limit < 0) {
+      alert('The credit limit cannot be negative.');
+      return;
+    }
+
+    const editing = isEditMode && editingCustomerId !== null;
+    if (useServer) {
+      setPosBusy(true);
+      try {
+        const saved = editing ? await customerApi.update(editingCustomerId, form) : await customerApi.create(form);
+        setCustomers((list) => (editing ? list.map((c) => (c.id === saved.id ? saved : c)) : [...list, saved]));
+        alert(`Customer "${saved.name}" (${saved.customerCode}) ${editing ? 'updated' : 'added'} successfully!`);
+      } catch (e) {
+        alert(errorText(e)); // the form stays open so nothing typed is lost
+        return;
+      } finally {
+        setPosBusy(false);
+      }
+    } else if (editing) {
+      setCustomers((list) =>
+        list.map((c) =>
+          c.id === editingCustomerId
+            ? {
+                ...c,
+                ...form,
+                customerCode: form.customerCode || c.customerCode,
+                balance: parseFloat(form.openingBalance || c.balance.toString() || '0'),
+              }
+            : c,
+        ),
+      );
+      alert(`Customer "${form.name}" (${form.customerCode}) updated successfully!`);
+    } else {
+      const newId = Math.max(...customers.map((c) => c.id), 0) + 1;
+      const finalCustomerCode = form.customerCode || generateCustomerCode();
+      setCustomers((list) => [
+        ...list,
+        { ...form, id: newId, customerCode: finalCustomerCode, balance: parseFloat(form.openingBalance || '0') },
+      ]);
+      alert(`Customer "${form.name}" (${finalCustomerCode}) added successfully with ${form.deliveryAddresses.length} delivery address(es)!`);
+    }
+    closeCustomerForm();
+  };
+
+  /** The customer's list row and the open window both show the new balance. */
+  const applyUpdatedCustomer = (updated: PosCustomer) => {
+    setCustomers((list) => list.map((c) => (c.id === updated.id ? updated : c)));
+    setActiveCustomer(updated);
+    customerApi.recentTransactions().then(setRecentTxns).catch(() => {});
+  };
+
+  const submitPayment = async () => {
+    const billsTotal = (mockOutstandingBills[activeCustomer.id] || [])
+      .filter((bill) => selectedBills.includes(bill.id))
+      .reduce((sum, bill) => sum + bill.dueAmount, 0);
+    const amount = parseFloat(paymentAmount || '') || billsTotal;
+    if (!(amount > 0)) {
+      alert('Please select bills or enter a valid amount');
+      return;
+    }
+
+    if (useServer) {
+      setPosBusy(true);
+      try {
+        applyUpdatedCustomer(await customerApi.receivePayment(activeCustomer.id, amount, paymentMethod as ReceiptMethod));
+      } catch (e) {
+        alert(errorText(e)); // e.g. no open session; the window stays open
+        return;
+      } finally {
+        setPosBusy(false);
+      }
+      alert(`Payment of AED ${amount.toFixed(2)} received via ${paymentMethod}!`);
+    } else {
+      const billsSettled =
+        selectedBills.length > 0
+          ? `\nBills settled: ${selectedBills
+              .map((id) => mockOutstandingBills[activeCustomer.id].find((b) => b.id === id)?.invoiceNo)
+              .join(', ')}`
+          : '';
+      alert(`Payment of AED ${amount} received via ${paymentMethod}!${billsSettled}`);
+    }
+    setShowPaymentModal(false);
+    setPaymentAmount('');
+    setSelectedBills([]);
+  };
+
+  const submitAdvance = async () => {
+    const amount = parseFloat(advanceAmount);
+    if (!(amount > 0)) {
+      alert('Please enter a valid amount');
+      return;
+    }
+
+    if (useServer) {
+      setPosBusy(true);
+      try {
+        applyUpdatedCustomer(await customerApi.giveAdvance(activeCustomer.id, amount, advanceMethod as ReceiptMethod));
+      } catch (e) {
+        alert(errorText(e));
+        return;
+      } finally {
+        setPosBusy(false);
+      }
+      alert(`Advance of AED ${amount.toFixed(2)} received via ${advanceMethod}!`);
+    } else {
+      alert(`Advance of AED ${advanceAmount} given via ${advanceMethod}!`);
+    }
+    setShowAdvanceModal(false);
+    setAdvanceAmount('');
+  };
+
+  const recordCashMovement = async () => {
+    const amount = parseFloat(cashDropForm.amount);
+    if (!cashDropForm.amount || !cashDropForm.reason || !cashDropForm.receivedBy) {
+      alert('Please fill all required fields');
+      return;
+    }
+    if (!(amount > 0)) {
+      alert('Enter an amount greater than zero.');
+      return;
+    }
+
+    let record: ReturnType<typeof toCashDropRecord>;
+    if (useServer) {
+      setPosBusy(true);
+      try {
+        record = toCashDropRecord(
+          await posApi.recordCashMovement({
+            type: cashDropForm.type as CashMovementType,
+            amount,
+            reason: cashDropForm.reason,
+            reference: cashDropForm.reference,
+            receivedBy: cashDropForm.receivedBy,
+            notes: cashDropForm.notes,
+          }),
+        );
+      } catch (e) {
+        alert(errorText(e)); // the form stays open so nothing typed is lost
+        return;
+      } finally {
+        setPosBusy(false);
+      }
+    } else {
+      record = {
+        id: `${cashDropForm.type.toUpperCase().slice(0, 2)}${(cashDropRecords.length + 1).toString().padStart(3, '0')}`,
+        date: new Date().toLocaleDateString('en-CA'),
+        time: new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }),
+        type: cashDropForm.type as CashMovementType,
+        amount,
+        reason: cashDropForm.reason,
+        reference: cashDropForm.reference || 'N/A',
+        receivedBy: cashDropForm.receivedBy,
+        notes: cashDropForm.notes,
+        performedBy: user?.user_metadata.name ?? 'John Cashier',
+      };
+    }
+
+    setCashDropRecords((records) => [record, ...records]);
+    setShowCashDropModal(false);
+    setCashDropForm({ type: 'drop', amount: '', reason: '', reference: '', receivedBy: '', notes: '' });
+    alert(`${record.type === 'drop' ? 'Cash Drop' : record.type === 'cashout' ? 'Cash Out' : 'Card Out'} recorded successfully!`);
+  };
+
+  // Expected drawer cash: the server's figure, or the old sample number for demo accounts.
+  const expectedCash = session ? session.expectedCash : 3450;
+  // Sales for the open session (real accounts); demo accounts keep the sample figures.
+  const sales = session?.sales;
+  const fmt = (n: number) => n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+  // Saved on the backend for real accounts; demo accounts keep the sample customers above.
+  const [customers, setCustomers] = useState<PosCustomer[]>(useServer ? [] : demoCustomers);
+  const [recentTxns, setRecentTxns] = useState<LedgerRow[]>([]);
+  const [statementTxns, setStatementTxns] = useState<LedgerRow[]>([]);
+  const receivables = customers.filter((c) => c.balance > 0).reduce((sum, c) => sum + c.balance, 0);
+  const advances = customers.filter((c) => c.balance < 0).reduce((sum, c) => sum - c.balance, 0);
+  const vipCount = customers.filter((c) => c.status === 'VIP').length;
 
   // Mock outstanding bills for customers
   const mockOutstandingBills: Record<number, Array<{id: string, date: string, invoiceNo: string, totalAmount: number, receivedAmount: number, dueAmount: number, dueDate: string}>> = {
@@ -225,14 +528,59 @@ export default function ServePos({ onBack }: ServePosProps) {
     ]
   };
 
-  const mockTransactions = [
+  const mockTransactions: LedgerRow[] = [
     { date: '2025-12-27', docNo: 'INV-1234', type: 'Invoice', debit: 450.00, credit: 0, balance: 450.00 },
     { date: '2025-12-26', docNo: 'PMT-0567', type: 'Payment', debit: 0, credit: 200.00, balance: 650.00 },
     { date: '2025-12-25', docNo: 'INV-1220', type: 'Invoice', debit: 350.00, credit: 0, balance: 850.00 },
     { date: '2025-12-24', docNo: 'ADV-0089', type: 'Advance', debit: 0, credit: 500.00, balance: 500.00 }
   ];
 
-  const { signOut } = useAuth();
+  // Saved ledger rows for real accounts, sample rows for the demo accounts.
+  const recentRows: LedgerRow[] = useServer ? recentTxns : mockTransactions;
+  const statementRows: LedgerRow[] = useServer ? statementTxns : mockTransactions;
+
+  const { signOut, user } = useAuth();
+
+  // On open, pick up a session that is still running (page refreshed, or opened on another screen).
+  useEffect(() => {
+    if (!useServer) return;
+    syncSession().catch((e) => setPosError(errorText(e)));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Load the saved cash drops / payouts whenever that page is opened.
+  useEffect(() => {
+    if (!useServer || currentView !== 'cashdrop') return;
+    let cancelled = false;
+    posApi
+      .cashMovements()
+      .then((list) => {
+        if (!cancelled) setCashDropRecords(list.map(toCashDropRecord));
+      })
+      .catch((e) => {
+        if (!cancelled) setPosError(errorText(e));
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentView]);
+
+  // Customers: the card shows a count, the Customers page shows the list and recent transactions.
+  useEffect(() => {
+    if (!useServer || (currentView !== 'customers' && currentView !== 'cards')) return;
+    customerApi.list().then(setCustomers).catch((e) => setPosError(errorText(e)));
+    if (currentView === 'customers') customerApi.recentTransactions().then(setRecentTxns).catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentView]);
+
+  // The statement is loaded when its window opens.
+  useEffect(() => {
+    if (!useServer || !showStatementModal || !activeCustomer) return;
+    setStatementTxns([]);
+    customerApi.statement(activeCustomer.id).then(setStatementTxns).catch((e) => alert(errorText(e)));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [showStatementModal, activeCustomer?.id]);
 
   return (
     <div className="size-full flex flex-col bg-dd-bg max-lg:block max-lg:overflow-y-auto">
@@ -287,6 +635,17 @@ export default function ServePos({ onBack }: ServePosProps) {
 
       {/* Main Content */}
       <main className={`flex-1 overflow-y-auto ${currentView === 'console' || currentView === 'live-orders' ? 'p-0 lg:p-8' : 'p-4 sm:p-6 lg:p-8'}`}>
+        {posError && (
+          <div
+            role="alert"
+            className="mb-4 flex items-start justify-between gap-3 rounded-xl border border-dd-danger/30 bg-dd-danger/10 px-4 py-3 text-sm text-dd-danger"
+          >
+            <span>{posError}</span>
+            <button onClick={() => setPosError(null)} className="shrink-0 underline">
+              Dismiss
+            </button>
+          </div>
+        )}
         {/* Card View - Control Center */}
         {currentView === 'cards' && (
           <div>
@@ -373,7 +732,7 @@ export default function ServePos({ onBack }: ServePosProps) {
                 <h3 className="text-lg mb-2 text-dd-text">Customers</h3>
                 <p className="text-sm text-dd-muted mb-3">Manage transactions, statements, payments, and advances</p>
                 <span className="inline-block text-xs px-2 py-1 rounded-lg bg-dd-teal/20 text-dd-teal whitespace-nowrap">
-                  {mockCustomers.length} customers
+                  {customers.length} customers
                 </span>
               </button>
 
@@ -512,11 +871,11 @@ export default function ServePos({ onBack }: ServePosProps) {
                 <div className="grid grid-cols-2 gap-4 mb-6">
                   <div>
                     <label className="text-sm text-dd-muted block mb-2">Session Date/Time</label>
-                    <p className="text-dd-text">Dec 27, 2025 • 2:30 PM</p>
+                    <p className="text-dd-text">{`${new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })} • ${new Date().toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}`}</p>
                   </div>
                   <div>
                     <label className="text-sm text-dd-muted block mb-2">Cashier</label>
-                    <p className="text-dd-text">John Cashier</p>
+                    <p className="text-dd-text">{user?.user_metadata.name ?? 'Cashier'}</p>
                   </div>
                 </div>
 
@@ -569,6 +928,9 @@ export default function ServePos({ onBack }: ServePosProps) {
                     rows={3}
                     className="w-full border border-dd-border rounded-xl px-4 py-3 focus:outline-none focus:ring-2 focus:ring-dd-saffron text-dd-text"
                     placeholder="Enter any notes about the starting float..."
+                    value={startNotes}
+                    onChange={(e) => setStartNotes(e.target.value)}
+                    maxLength={500}
                   />
                 </div>
 
@@ -578,10 +940,10 @@ export default function ServePos({ onBack }: ServePosProps) {
                   </button>
                   <button 
                     onClick={startSession}
-                    disabled={parseFloat(calculateTotal(startDenominations)) === 0}
+                    disabled={posBusy || parseFloat(calculateTotal(startDenominations)) === 0}
                     className="flex-1 bg-dd-saffron text-dd-navy px-6 py-3 rounded-xl hover:bg-dd-saffron-hover transition-colors disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap"
                   >
-                    Start Session
+                    {posBusy ? "Starting…" : "Start Session"}
                   </button>
                 </div>
               </div>
@@ -636,42 +998,42 @@ export default function ServePos({ onBack }: ServePosProps) {
               <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mb-6">
                 <div>
                   <p className="text-sm text-dd-muted mb-1">Session ID</p>
-                  <p className="text-dd-text">SES-2025-1227-001</p>
+                  <p className="text-dd-text">{session?.sessionNo ?? 'SES-2025-1227-001'}</p>
                 </div>
                 <div>
                   <p className="text-sm text-dd-muted mb-1">Open Time</p>
-                  <p className="text-dd-text">2:30 PM</p>
+                  <p className="text-dd-text">{session ? new Date(session.openedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : '2:30 PM'}</p>
                 </div>
                 <div>
                   <p className="text-sm text-dd-muted mb-1">Cashier</p>
-                  <p className="text-dd-text">John Cashier</p>
+                  <p className="text-dd-text">{session?.cashier ?? 'John Cashier'}</p>
                 </div>
                 <div>
                   <p className="text-sm text-dd-muted mb-1">Terminal</p>
-                  <p className="text-dd-text">Terminal 01</p>
+                  <p className="text-dd-text">{session?.terminal ?? 'Terminal 01'}</p>
                 </div>
               </div>
 
               <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
                 <div className="bg-gray-50 p-4 rounded-xl">
                   <p className="text-sm text-dd-muted mb-1">Gross Sales</p>
-                  <p className="text-xl text-dd-text">AED 4,850.00</p>
+                  <p className="text-xl text-dd-text">AED {sales ? fmt(sales.grossSales) : '4,850.00'}</p>
                 </div>
                 <div className="bg-gray-50 p-4 rounded-xl">
                   <p className="text-sm text-dd-muted mb-1">Discounts</p>
-                  <p className="text-xl text-dd-danger">-AED 125.00</p>
+                  <p className="text-xl text-dd-danger">-AED {sales ? fmt(sales.discounts) : '125.00'}</p>
                 </div>
                 <div className="bg-gray-50 p-4 rounded-xl">
                   <p className="text-sm text-dd-muted mb-1">Tax</p>
-                  <p className="text-xl text-dd-text">AED 242.50</p>
+                  <p className="text-xl text-dd-text">AED {sales ? fmt(sales.tax + sales.service) : '242.50'}</p>
                 </div>
                 <div className="bg-gray-50 p-4 rounded-xl">
                   <p className="text-sm text-dd-muted mb-1">Refunds</p>
-                  <p className="text-xl text-dd-danger">-AED 85.00</p>
+                  <p className="text-xl text-dd-danger">-AED {sales ? '0.00' : '85.00'}</p>
                 </div>
                 <div className="bg-dd-saffron/10 p-4 rounded-xl">
                   <p className="text-sm text-dd-muted mb-1">Net Sales</p>
-                  <p className="text-xl text-dd-saffron">AED 4,882.50</p>
+                  <p className="text-xl text-dd-saffron">AED {sales ? fmt(sales.netSales) : '4,882.50'}</p>
                 </div>
               </div>
             </div>
@@ -683,28 +1045,28 @@ export default function ServePos({ onBack }: ServePosProps) {
                   <Banknote className="w-8 h-8 text-dd-success" />
                   <div>
                     <p className="text-sm text-dd-muted">Cash</p>
-                    <p className="text-lg text-dd-text">AED 2,450.00</p>
+                    <p className="text-lg text-dd-text">AED {sales ? fmt(sales.cash) : '2,450.00'}</p>
                   </div>
                 </div>
                 <div className="flex items-center gap-3 p-4 bg-gray-50 rounded-xl">
                   <CreditCard className="w-8 h-8 text-dd-info" />
                   <div>
                     <p className="text-sm text-dd-muted">Card</p>
-                    <p className="text-lg text-dd-text">AED 1,850.00</p>
+                    <p className="text-lg text-dd-text">AED {sales ? fmt(sales.card) : '1,850.00'}</p>
                   </div>
                 </div>
                 <div className="flex items-center gap-3 p-4 bg-gray-50 rounded-xl">
                   <DollarSign className="w-8 h-8 text-dd-teal" />
                   <div>
-                    <p className="text-sm text-dd-muted">Bank Transfer</p>
-                    <p className="text-lg text-dd-text">AED 482.50</p>
+                    <p className="text-sm text-dd-muted">{sales ? 'Comp / Staff' : 'Bank Transfer'}</p>
+                    <p className="text-lg text-dd-text">AED {sales ? fmt(sales.complimentary + sales.staffFood) : '482.50'}</p>
                   </div>
                 </div>
                 <div className="flex items-center gap-3 p-4 bg-gray-50 rounded-xl">
                   <Receipt className="w-8 h-8 text-dd-warning" />
                   <div>
                     <p className="text-sm text-dd-muted">Credit</p>
-                    <p className="text-lg text-dd-text">AED 100.00</p>
+                    <p className="text-lg text-dd-text">AED {sales ? fmt(sales.credit) : '100.00'}</p>
                   </div>
                 </div>
               </div>
@@ -716,7 +1078,7 @@ export default function ServePos({ onBack }: ServePosProps) {
               <div className="mb-6 flex items-center justify-between p-4 bg-gray-50 rounded-xl">
                 <div>
                   <p className="text-sm text-dd-muted mb-1">Expected Cash</p>
-                  <p className="text-xl sm:text-2xl text-dd-text">AED 3,450.00</p>
+                  <p className="text-xl sm:text-2xl text-dd-text">AED {expectedCash.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</p>
                 </div>
                 <div className="text-right">
                   <p className="text-sm text-dd-muted mb-1">Counted Cash</p>
@@ -724,12 +1086,20 @@ export default function ServePos({ onBack }: ServePosProps) {
                 </div>
                 <div className="text-right">
                   <p className="text-sm text-dd-muted mb-1">Variance</p>
-                  <p className={`text-xl sm:text-2xl ${parseFloat(calculateTotal(closeDenominations)) - 3450 >= 0 ? 'text-dd-success' : 'text-dd-danger'}`}>
-                    {parseFloat(calculateTotal(closeDenominations)) - 3450 >= 0 ? '+' : ''}
-                    {(parseFloat(calculateTotal(closeDenominations)) - 3450).toFixed(2)}
+                  <p className={`text-xl sm:text-2xl ${parseFloat(calculateTotal(closeDenominations)) - expectedCash >= 0 ? 'text-dd-success' : 'text-dd-danger'}`}>
+                    {parseFloat(calculateTotal(closeDenominations)) - expectedCash >= 0 ? '+' : ''}
+                    {(parseFloat(calculateTotal(closeDenominations)) - expectedCash).toFixed(2)}
                   </p>
                 </div>
               </div>
+
+              {session && (
+                <p className="-mt-3 mb-6 text-xs text-dd-muted">
+                  Float AED {session.openingFloat.toFixed(2)} + cash sales AED {session.sales.cash.toFixed(2)} + customer cash AED{' '}
+                  {session.customerReceipts.toFixed(2)} − cash drops AED {session.cashDrops.toFixed(2)} − cash payouts AED{' '}
+                  {session.cashOuts.toFixed(2)}
+                </p>
+              )}
 
               <div className="border border-dd-border rounded-xl overflow-x-auto mb-6">
                 <table className="w-full">
@@ -781,7 +1151,8 @@ export default function ServePos({ onBack }: ServePosProps) {
                 </button>
                 <button 
                   onClick={closeSession}
-                  className="flex-1 bg-dd-danger text-white px-6 py-3 rounded-xl hover:bg-red-600 transition-colors flex items-center justify-center gap-2 whitespace-nowrap"
+                  disabled={posBusy}
+                  className="flex-1 bg-dd-danger text-white px-6 py-3 rounded-xl hover:bg-red-600 transition-colors flex items-center justify-center gap-2 whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   <Shield className="w-4 h-4" />
                   Close Session (Manager PIN)
@@ -844,28 +1215,28 @@ export default function ServePos({ onBack }: ServePosProps) {
                   <Users className="w-4 h-4 text-dd-info" />
                   <span className="text-xs text-dd-muted">Total Customers</span>
                 </div>
-                <p className="text-xl sm:text-2xl text-dd-text">{mockCustomers.length}</p>
+                <p className="text-xl sm:text-2xl text-dd-text">{customers.length}</p>
               </div>
               <div className="bg-white p-4 rounded-lg border border-dd-border">
                 <div className="flex items-center gap-2 mb-2">
                   <TrendingUp className="w-4 h-4 text-dd-success" />
                   <span className="text-xs text-dd-muted">Total Receivables</span>
                 </div>
-                <p className="text-xl sm:text-2xl text-dd-success">AED 730.00</p>
+                <p className="text-xl sm:text-2xl text-dd-success">AED {receivables.toFixed(2)}</p>
               </div>
               <div className="bg-white p-4 rounded-lg border border-dd-border">
                 <div className="flex items-center gap-2 mb-2">
                   <TrendingDown className="w-4 h-4 text-dd-danger" />
                   <span className="text-xs text-dd-muted">Total Advances</span>
                 </div>
-                <p className="text-xl sm:text-2xl text-dd-danger">AED 120.50</p>
+                <p className="text-xl sm:text-2xl text-dd-danger">AED {advances.toFixed(2)}</p>
               </div>
               <div className="bg-white p-4 rounded-lg border border-dd-border">
                 <div className="flex items-center gap-2 mb-2">
                   <Award className="w-4 h-4 text-dd-saffron" />
                   <span className="text-xs text-dd-muted">VIP Customers</span>
                 </div>
-                <p className="text-xl sm:text-2xl text-dd-text">1</p>
+                <p className="text-xl sm:text-2xl text-dd-text">{vipCount}</p>
               </div>
             </div>
 
@@ -884,7 +1255,7 @@ export default function ServePos({ onBack }: ServePosProps) {
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-dd-border">
-                      {mockCustomers.map((customer) => (
+                      {customers.map((customer) => (
                         <tr key={customer.id} className="hover:bg-gray-50 transition-colors">
                           <td className="px-4 py-4">
                             <div className="flex items-center gap-3">
@@ -1008,7 +1379,10 @@ export default function ServePos({ onBack }: ServePosProps) {
                   </h3>
                 </div>
                 <div className="divide-y divide-dd-border">
-                  {mockTransactions.map((txn, idx) => (
+                  {recentRows.length === 0 && (
+                    <p className="p-4 text-sm text-dd-muted">No transactions yet.</p>
+                  )}
+                  {recentRows.map((txn, idx) => (
                     <div key={idx} className="p-4 flex items-center justify-between hover:bg-gray-50 transition-colors max-sm:flex-wrap gap-y-2">
                       <div className="flex items-center gap-3">
                         <div className={`w-10 h-10 rounded-lg flex items-center justify-center ${
@@ -1095,7 +1469,7 @@ export default function ServePos({ onBack }: ServePosProps) {
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-dd-border">
-                          {mockTransactions.map((txn, idx) => (
+                          {statementRows.map((txn, idx) => (
                             <tr key={idx} className="hover:bg-gray-50">
                               <td className="px-4 py-3 text-dd-text text-sm">{txn.date}</td>
                               <td className="px-4 py-3 text-dd-text text-sm">{txn.docNo}</td>
@@ -1370,26 +1744,9 @@ export default function ServePos({ onBack }: ServePosProps) {
                       Cancel
                     </button>
                     <button
-                      onClick={() => {
-                        const amount = paymentAmount || (mockOutstandingBills[activeCustomer.id] || [])
-                          .filter(bill => selectedBills.includes(bill.id))
-                          .reduce((sum, bill) => sum + bill.dueAmount, 0);
-                        
-                        if (amount > 0) {
-                          const billsSettled = selectedBills.length > 0 
-                            ? `\nBills settled: ${selectedBills.map(id => 
-                                mockOutstandingBills[activeCustomer.id].find(b => b.id === id)?.invoiceNo
-                              ).join(', ')}`
-                            : '';
-                          alert(`Payment of AED ${amount} received via ${paymentMethod}!${billsSettled}`);
-                          setShowPaymentModal(false);
-                          setPaymentAmount('');
-                          setSelectedBills([]);
-                        } else {
-                          alert('Please select bills or enter a valid amount');
-                        }
-                      }}
-                      className="flex-1 px-4 py-3 bg-dd-success text-white rounded-lg hover:bg-dd-success/90 transition-colors whitespace-nowrap"
+                      onClick={submitPayment}
+                      disabled={posBusy}
+                      className="flex-1 px-4 py-3 bg-dd-success text-white rounded-lg hover:bg-dd-success/90 transition-colors whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed"
                     >
                       Receive Payment
                     </button>
@@ -1491,16 +1848,9 @@ export default function ServePos({ onBack }: ServePosProps) {
                       Cancel
                     </button>
                     <button
-                      onClick={() => {
-                        if (advanceAmount && parseFloat(advanceAmount) > 0) {
-                          alert(`Advance of AED ${advanceAmount} given via ${advanceMethod}!`);
-                          setShowAdvanceModal(false);
-                          setAdvanceAmount('');
-                        } else {
-                          alert('Please enter a valid amount');
-                        }
-                      }}
-                      className="flex-1 px-4 py-3 bg-dd-info text-white rounded-lg hover:bg-dd-info/90 transition-colors whitespace-nowrap"
+                      onClick={submitAdvance}
+                      disabled={posBusy}
+                      className="flex-1 px-4 py-3 bg-dd-info text-white rounded-lg hover:bg-dd-info/90 transition-colors whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed"
                     >
                       Give Advance
                     </button>
@@ -1807,12 +2157,17 @@ export default function ServePos({ onBack }: ServePosProps) {
                               type="number"
                               value={newCustomerForm.openingBalance}
                               onChange={(e) => setNewCustomerForm({ ...newCustomerForm, openingBalance: e.target.value })}
-                              className="w-full pl-16 pr-4 py-3 border border-dd-border rounded-lg focus:outline-none focus:ring-2 focus:ring-dd-saffron"
+                              disabled={useServer && isEditMode}
+                              className="w-full pl-16 pr-4 py-3 border border-dd-border rounded-lg focus:outline-none focus:ring-2 focus:ring-dd-saffron disabled:bg-gray-50 disabled:text-dd-muted"
                               placeholder="0.00"
                               step="0.01"
                             />
                           </div>
-                          <p className="text-xs text-dd-muted mt-1">Positive = Customer owes you, Negative = You owe customer</p>
+                          <p className="text-xs text-dd-muted mt-1">
+                            {useServer && isEditMode
+                              ? 'Current balance. It changes only through payments, advances and invoices.'
+                              : 'Positive = Customer owes you, Negative = You owe customer'}
+                          </p>
                         </div>
 
                         <div>
@@ -1992,84 +2347,9 @@ export default function ServePos({ onBack }: ServePosProps) {
                       Cancel
                     </button>
                     <button
-                      onClick={() => {
-                        if (newCustomerForm.name && newCustomerForm.phone) {
-                          if (isEditMode && editingCustomerId !== null) {
-                            // Edit mode - update existing customer
-                            const updatedCustomers = mockCustomers.map(c => {
-                              if (c.id === editingCustomerId) {
-                                return {
-                                  ...c,
-                                  customerCode: newCustomerForm.customerCode || c.customerCode,
-                                  name: newCustomerForm.name,
-                                  phone: newCustomerForm.phone,
-                                  phone2: newCustomerForm.phone2,
-                                  phone3: newCustomerForm.phone3,
-                                  status: newCustomerForm.status,
-                                  address: newCustomerForm.address,
-                                  addressLabel: newCustomerForm.addressLabel,
-                                  creditLimitType: newCustomerForm.creditLimitType,
-                                  creditLimitAmount: newCustomerForm.creditLimitAmount,
-                                  creditLimitBills: newCustomerForm.creditLimitBills,
-                                  discountPercentage: newCustomerForm.discountPercentage,
-                                  balance: parseFloat(newCustomerForm.openingBalance || c.balance?.toString() || '0'),
-                                  deliveryAddresses: newCustomerForm.deliveryAddresses
-                                };
-                              }
-                              return c;
-                            });
-                            setMockCustomers(updatedCustomers);
-                            alert(`Customer "${newCustomerForm.name}" (${newCustomerForm.customerCode}) updated successfully!`);
-                          } else {
-                            // Add mode - create new customer
-                            const newId = Math.max(...mockCustomers.map(c => c.id), 0) + 1;
-                            const openingBal = parseFloat(newCustomerForm.openingBalance || '0');
-                            const finalCustomerCode = newCustomerForm.customerCode || generateCustomerCode();
-                            const newCustomer = {
-                              id: newId,
-                              customerCode: finalCustomerCode,
-                              name: newCustomerForm.name,
-                              phone: newCustomerForm.phone,
-                              phone2: newCustomerForm.phone2,
-                              phone3: newCustomerForm.phone3,
-                              balance: openingBal,
-                              status: newCustomerForm.status,
-                              address: newCustomerForm.address,
-                              addressLabel: newCustomerForm.addressLabel,
-                              creditLimitType: newCustomerForm.creditLimitType,
-                              creditLimitAmount: newCustomerForm.creditLimitAmount,
-                              creditLimitBills: newCustomerForm.creditLimitBills,
-                              discountPercentage: newCustomerForm.discountPercentage,
-                              deliveryAddresses: newCustomerForm.deliveryAddresses
-                            };
-                            setMockCustomers([...mockCustomers, newCustomer]);
-                            alert(`Customer "${newCustomer.name}" (${finalCustomerCode}) added successfully with ${newCustomerForm.deliveryAddresses.length} delivery address(es)!`);
-                          }
-                          setShowAddCustomerModal(false);
-                          setIsEditMode(false);
-                          setEditingCustomerId(null);
-                          setNewCustomerForm({ 
-                            customerCode: '',
-                            name: '', 
-                            phone: '', 
-                            phone2: '',
-                            phone3: '',
-                            status: 'Active',
-                            address: '',
-                            addressLabel: 'Home',
-                            creditLimitType: 'amount',
-                            creditLimitAmount: '',
-                            creditLimitBills: '',
-                            discountPercentage: '',
-                            openingBalance: '',
-                            deliveryAddresses: []
-                          });
-                          setNewDeliveryAddress({ label: '', address: '' });
-                        } else {
-                          alert('Please fill all required fields (Name and Phone)');
-                        }
-                      }}
-                      className="flex-1 px-4 py-3 bg-dd-saffron text-dd-navy rounded-lg hover:bg-dd-saffron/90 transition-colors flex items-center justify-center gap-2 whitespace-nowrap"
+                      onClick={saveCustomer}
+                      disabled={posBusy}
+                      className="flex-1 px-4 py-3 bg-dd-saffron text-dd-navy rounded-lg hover:bg-dd-saffron/90 transition-colors flex items-center justify-center gap-2 whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed"
                     >
                       {isEditMode ? <Save className="w-5 h-5" /> : <UserPlus className="w-5 h-5" />}
                       {isEditMode ? 'Update Customer' : 'Add Customer'}
@@ -2397,39 +2677,12 @@ export default function ServePos({ onBack }: ServePosProps) {
                       Cancel
                     </button>
                     <button
-                      onClick={() => {
-                        if (cashDropForm.amount && cashDropForm.reason && cashDropForm.receivedBy) {
-                          const newRecord = {
-                            id: `${cashDropForm.type.toUpperCase().slice(0, 2)}${(cashDropRecords.length + 1).toString().padStart(3, '0')}`,
-                            date: new Date().toISOString().split('T')[0],
-                            time: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false }),
-                            type: cashDropForm.type as 'drop' | 'cashout' | 'cardout',
-                            amount: parseFloat(cashDropForm.amount),
-                            reason: cashDropForm.reason,
-                            reference: cashDropForm.reference || 'N/A',
-                            receivedBy: cashDropForm.receivedBy,
-                            notes: cashDropForm.notes,
-                            performedBy: 'John Cashier'
-                          };
-                          setCashDropRecords([newRecord, ...cashDropRecords]);
-                          setShowCashDropModal(false);
-                          setCashDropForm({
-                            type: 'drop',
-                            amount: '',
-                            reason: '',
-                            reference: '',
-                            receivedBy: '',
-                            notes: ''
-                          });
-                          alert(`${cashDropForm.type === 'drop' ? 'Cash Drop' : cashDropForm.type === 'cashout' ? 'Cash Out' : 'Card Out'} recorded successfully!`);
-                        } else {
-                          alert('Please fill all required fields');
-                        }
-                      }}
-                      className="flex-1 px-4 py-3 bg-dd-saffron text-dd-navy rounded-lg hover:bg-dd-saffron/90 transition-colors flex items-center justify-center gap-2 whitespace-nowrap"
+                      onClick={recordCashMovement}
+                      disabled={posBusy}
+                      className="flex-1 px-4 py-3 bg-dd-saffron text-dd-navy rounded-lg hover:bg-dd-saffron/90 transition-colors flex items-center justify-center gap-2 whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed"
                     >
                       <Save className="w-5 h-5" />
-                      Record Transaction
+                      {posBusy ? 'Saving…' : 'Record Transaction'}
                     </button>
                   </div>
                 </div>
@@ -2502,7 +2755,7 @@ export default function ServePos({ onBack }: ServePosProps) {
                     <div className="grid grid-cols-2 gap-x-8 gap-y-2 text-sm">
                       <div className="flex justify-between">
                         <span className="text-dd-muted">Session ID:</span>
-                        <span className="text-dd-text font-mono">SES-2025-1227-001</span>
+                        <span className="text-dd-text font-mono">{session?.sessionNo ?? 'SES-2025-1227-001'}</span>
                       </div>
                       <div className="flex justify-between">
                         <span className="text-dd-muted">Terminal:</span>
@@ -2828,7 +3081,7 @@ export default function ServePos({ onBack }: ServePosProps) {
                       <Clock className="w-3 h-3" />
                       <span>Generated: Jan 03, 2026 • 6:45:32 PM</span>
                     </div>
-                    <p className="text-xs text-dd-muted">Operator: John Cashier • Terminal 01</p>
+                    <p className="text-xs text-dd-muted">Operator: {session?.cashier ?? 'John Cashier'} • {session?.terminal ?? 'Terminal 01'}</p>
                     <div className="border-t border-dashed border-gray-300 pt-2 mt-4">
                       <p className="text-xs text-dd-muted font-mono">Report #: XR-2025-1227-001</p>
                     </div>
@@ -2861,7 +3114,7 @@ export default function ServePos({ onBack }: ServePosProps) {
             {/* Modal Footer - Action Buttons */}
             <div className="bg-gray-100 px-4 sm:px-6 py-4 flex items-center justify-between border-t border-gray-200 max-2xl:flex-wrap gap-y-2">
               <div className="text-sm text-dd-muted">
-                <p>Session: SES-2025-1227-001 • Status: <span className="text-dd-success">Active</span></p>
+                <p>Session: {session?.sessionNo ?? 'SES-2025-1227-001'} • Status: <span className="text-dd-success">Active</span></p>
               </div>
               <div className="flex gap-3 max-2xl:flex-wrap">
                 <button

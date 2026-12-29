@@ -12,15 +12,19 @@ import MergeOrdersModal from '../modals/MergeOrdersModal';
 import TableReservationModal from '../modals/TableReservationModal';
 import OrderTypeColorModal from '../modals/OrderTypeColorModal';
 import SaleReturnModal from '../modals/SaleReturnModal';
+import { hasServerLogin } from '../lib/posApi';
+import { orderApi } from '../lib/orderApi';
 
 interface LiveOrdersListProps {
   onOpenOrder: (orderId: string) => void;
   onCreateNew: () => void;
   onCreateDineIn?: (tableInfo: { number: string; floor: string }) => void;
   liveOrders?: any[]; // Pass live orders from parent
+  onChanged?: () => void; // Called after a bill is printed or settled, so the parent reloads the list
 }
 
-export default function LiveOrdersList({ onOpenOrder, onCreateNew, onCreateDineIn, liveOrders }: LiveOrdersListProps) {
+export default function LiveOrdersList({ onOpenOrder, onCreateNew, onCreateDineIn, liveOrders, onChanged }: LiveOrdersListProps) {
+  const useServer = hasServerLogin();
   const [selectedFilter, setSelectedFilter] = useState('all');
   const [showWalkInConfirm, setShowWalkInConfirm] = useState(false);
   const [settlementModalOpen, setSettlementModalOpen] = useState(false);
@@ -214,6 +218,16 @@ export default function LiveOrdersList({ onOpenOrder, onCreateNew, onCreateDineI
 
   const handlePrintCheck = (e: React.MouseEvent, orderId: string) => {
     e.stopPropagation(); // Prevent card click
+    if (useServer) {
+      orderApi
+        .printCheck(orderId)
+        .then(() => {
+          alert(`Printing customer check for ${orderId}`);
+          onChanged?.();
+        })
+        .catch((err) => alert(err instanceof Error ? err.message : 'Could not print the check.'));
+      return;
+    }
     console.log('Printing check for order:', orderId);
     // TODO: Integrate with printer service
     alert(`Printing customer check for ${orderId}`);
@@ -222,7 +236,19 @@ export default function LiveOrdersList({ onOpenOrder, onCreateNew, onCreateDineI
   const handleSettle = (e: React.MouseEvent, orderId: string) => {
     e.stopPropagation(); // Prevent card click
     const order = allOrders.find(order => order.id === orderId);
-    
+
+    if (useServer) {
+      // Use the server's figures (tax rate, discounts) rather than working them back from the total.
+      orderApi
+        .get(orderId)
+        .then((d) => {
+          setSelectedOrderForSettlement({ ...order, subtotal: d.totals.subtotal, tax: d.totals.tax, taxRate: d.taxRate, serviceRate: d.serviceRate, total: d.totals.total });
+          setSettlementModalOpen(true);
+        })
+        .catch((err) => alert(err instanceof Error ? err.message : 'Could not open the bill.'));
+      return;
+    }
+
     // Check if it's an Online order
     if (order && order.type === 'Online') {
       // Auto-settle with Credit payment mode
@@ -663,14 +689,30 @@ export default function LiveOrdersList({ onOpenOrder, onCreateNew, onCreateDineI
       {settlementModalOpen && selectedOrderForSettlement && (
         <SettlementModal
           isOpen={settlementModalOpen}
-          onClose={() => setSettlementModalOpen(false)}
-          orderDetails={{
-            orderId: selectedOrderForSettlement.id,
-            customerName: selectedOrderForSettlement.customer,
-            subtotal: selectedOrderForSettlement.netAmount / 1.05,
-            tax: selectedOrderForSettlement.netAmount - (selectedOrderForSettlement.netAmount / 1.05),
-            total: selectedOrderForSettlement.netAmount
+          onClose={() => {
+            setSettlementModalOpen(false);
+            onChanged?.();
           }}
+          orderDetails={
+            useServer
+              ? {
+                  orderId: selectedOrderForSettlement.id,
+                  customerName: selectedOrderForSettlement.customer,
+                  subtotal: selectedOrderForSettlement.subtotal,
+                  tax: selectedOrderForSettlement.tax,
+                  total: selectedOrderForSettlement.total,
+                  taxRate: selectedOrderForSettlement.taxRate,
+                  serviceRate: selectedOrderForSettlement.serviceRate,
+                }
+              : {
+                  orderId: selectedOrderForSettlement.id,
+                  customerName: selectedOrderForSettlement.customer,
+                  subtotal: selectedOrderForSettlement.netAmount / 1.05,
+                  tax: selectedOrderForSettlement.netAmount - (selectedOrderForSettlement.netAmount / 1.05),
+                  total: selectedOrderForSettlement.netAmount
+                }
+          }
+          onConfirm={useServer ? (payload) => orderApi.settle(selectedOrderForSettlement.id, payload).then(() => undefined) : undefined}
         />
       )}
 
